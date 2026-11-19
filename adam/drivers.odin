@@ -43,9 +43,13 @@ adam_dispatch_pci_device :: proc(
 			blockCount: u64
 			nvmeDisk.dev, blockCount = nvme.init(device) or_return
 			defer if result != .Initialized {
-				nvme_rings_destroy(&nvmeDisk.dev, &nvmeDisk.rings)
-				nvme.controller_disable(nvmeDisk.dev.regs, nvmeDisk.dev.cap)
-
+				cleanupErr := nvme_rings_destroy(&nvmeDisk.dev, &nvmeDisk.rings)
+				if cleanupErr == .None && nvmeDisk.queue.sq != nil {
+					cleanupErr = nvme.queue_pair_destroy(&nvmeDisk.dev, nvmeDisk.queue.info)
+				}
+				delete(nvmeDisk.queue.states)
+				if cleanupErr == .None do cleanupErr = nvme.device_destroy(&nvmeDisk.dev)
+				if cleanupErr != .None do log.write(&adamLog, .Error, cleanupErr, u64(device.classCode))
 			}
 
 			table, capOffset := pci.msix_table(device) or_return
@@ -77,8 +81,8 @@ adam_dispatch_pci_device :: proc(
 				command | pci.COMMAND_INTX_DISABLE,
 			)
 
-			info := nvme.queue_pair_create(&nvmeDisk.dev, NVME_MSIX_ROW) or_return
-			nvmeDisk.queue = nvme.queue_init(info) or_return
+			nvmeDisk.queue.info = nvme.queue_pair_create(&nvmeDisk.dev, NVME_MSIX_ROW) or_return
+			nvmeDisk.queue = nvme.queue_init(nvmeDisk.queue.info) or_return
 			nvmeDisk.rings = nvme_rings_create(&nvmeDisk.dev, blockCount) or_return
 			disk: diskhelpers.Disk
 			{

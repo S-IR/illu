@@ -225,3 +225,26 @@ resource_remove :: proc(
 	ordered_remove_soa(resources, idx)
 	return removed, true
 }
+resource_range_pin_NO_LOCK :: proc(
+	domain: ^ProtectionDomain,
+	phys, size: u64,
+	pins: []^MemoryUnderlay,
+) -> (
+	used: int,
+	ok: bool,
+) {
+	assert(size > 0 && phys + size > phys)
+	first := resource_upper_bound(domain.resources[:], phys) - 1
+	assert(first >= 0)
+	assert(domain.resources.phys[first] <= phys)
+	end := phys + size
+	last := first
+	for last < len(domain.resources) && domain.resources.phys[last] < end do last += 1
+	if last - first > len(pins) do return 0, false
+	for idx in first ..< last {
+		underlay := domain.resources.underlay[idx]
+		memory_underlay_increment(underlay)
+		pins[idx - first] = underlay
+	}
+	return last - first, true
+}

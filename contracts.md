@@ -20,7 +20,7 @@ regrant: open. today the grant paths refuse it only by accident (flags {}); add 
 contract_access must hold the caller's domain read lock for the whole run (Delete frees rules under domains_write_lock).
 
 syscalls:
-- ContractCreate(handle, phys, size, descPtr). desc = {rPtr, rCount, wPtr, wCount}. caller owns [phys, phys+size) with W, owner has no rules.
+- ContractCreate(handle, phys, size, descPtr). desc = {rPtr, rCount, wPtr, wCount}. caller owns [phys, phys+size) (W only if wCount > 0), owner has no rules.
   target gets an unmapped resource with the rules, same underlay (increment).
 - ContractMemoryAccess(dst, buf, len, dir). len <= CONTRACT_ACCESS_MAX (64 = nvme SQE).
   write: copy bytes in, run wRules, store to dst (len 4/8 = one volatile store). read: run rRules BEFORE the load (read-to-clear regs), load, copy out.
@@ -36,7 +36,8 @@ ops:
 	Add Sub Shl Shr And   r[a] op= r[b]. add overflow / sub underflow / shl bits lost or r[b] >= 64 -> deny.
 	Jeq Jne Jlt Jge unsigned cmp r[a], r[b] -> pc = imm. imm > pc, imm <= len(rules) (== len = deny). Jle/Jgt = swap a b.
 	Accept
-	HasPermR/W      submitter holds R/W on [r[a], r[a]+r[b]), pin it
+	HasPermR/W      submitter holds R/W on [r[a], r[a]+r[b])
+	Pin             pin [r[a], r[a]+r[b]) (must be accessible). one underlay ref per covered resource. ContractMemoryAccess: always deny.
 	Copy            user [r[a], +r[b]) -> kernel buffer imm, pin, r[a] = buffer phys. buffers NOT designed yet.
 	ListR/W         buffer r[a], r[b] entries, stride imm (8..PAGE_SIZE). implicit r6 = entry len, r7 = chain period (0 none).
 	                entry addr % len != 0 -> deny. count > maxListEntries (from MDTS) -> deny.
@@ -51,10 +52,11 @@ what the kernel guarantees (not device correctness):
 - a contract that forgets a ptr field is adam's bug, not a kernel hole.
 
 PINS (loans)
-- HasPerm, Copy, List pin what they checked: atomic pinCount on the submitter's MemoryResource covering the range. deny releases them. reap releases them.
-- ProtDomainEdit Delete / Transfer / split of a pinned resource -> .Busy. no quarantine.
-- domain destroy must succeed: its pinned resources move to a kernel zombie list, freed at reap.
-- disk windows pin the same way: a revoke can't land an in-flight write on reassigned blocks.
+- pin = MemoryUnderlay ref: the memory can't go back to pmm while the device may touch it. pins the memory, not the domain's permission.
+- explicit Pin op in submit rules (HasPerm does not pin). slot records its underlays, reap/completion of orphan releases them. deny releases them.
+- Delete / domain destroy never .Busy for pins: the domain's view goes away, the pages stay alive until unpin.
+- revoke is not instant for in-flight IO: adam must see a range unpinned before regranting it (pin visibility, claude-memory.md). delete + fresh alloc is always safe.
+- disk windows pin the same way (Pin on the disk range).
 - Copy buffers live per in-flight slot until reap (device reads them).
 - hung device: pins stuck until adam resets the controller.
 

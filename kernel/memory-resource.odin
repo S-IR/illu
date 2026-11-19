@@ -47,10 +47,15 @@ resource_init :: proc(
 	}
 }
 
-resource_granted :: proc(owner: MemoryResource, r: syscalls.MemRegion) -> MemoryResource {
+resource_granted :: proc(
+	owner: MemoryResource,
+	r: syscalls.MemRegion,
+) -> (
+	granted: MemoryResource,
+) {
 	assert(!resource_contracted(owner))
 	assert(r.phys >= owner.phys && r.phys + r.size <= owner.phys + owner.size)
-	granted := owner
+	granted = owner
 	granted.phys = r.phys
 	granted.logical = r.logical
 	granted.size = r.size
@@ -72,7 +77,14 @@ resource_map :: proc(pml4: u64, r: MemoryResource, detached: ^[dynamic]u64) {
 	for offset := u64(0); offset < r.size; offset += pageBytes {
 		claimed := pmm.slot_claim(pml4, r.logical + offset, r.pageSize, detached)
 		print.kassert(claimed)
-		pmm.map_page(&kernelState.pmm, pml4, r.phys + offset, r.logical + offset, r.pageSize, r.flags)
+		pmm.map_page(
+			&kernelState.pmm,
+			pml4,
+			r.phys + offset,
+			r.logical + offset,
+			r.pageSize,
+			r.flags,
+		)
 	}
 }
 

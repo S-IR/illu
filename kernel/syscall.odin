@@ -131,10 +131,12 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		accepted, err := syscall_ring_submit(transmute(int)a1, a2, a3, a4)
 		return u64(err), accepted
 	case .RingReap:
-		finished, err := syscall_ring_reap(transmute(int)a1, a2, a3, a4, a5)
+		finished, err := syscall_ring_reap(transmute(int)a1, a2, a3, a4)
 		return u64(err), finished
 	case .RingDestroy:
 		return u64(syscall_ring_destroy(transmute(int)a1)), 0
+	case .RingWait:
+		return u64(syscall_ring_wait(transmute(int)a1, a2)), 0
 
 	case .DebugPrint:
 		domain := cpu.currentGrant.domain

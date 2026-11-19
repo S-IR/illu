@@ -1,7 +1,9 @@
 package kernel
+import ah "../asm_helpers"
 import "../lib/shared"
 import "../lib/spinlock"
 import "../lib/syscalls"
+import "../lib/userschedule"
 import "base:intrinsics"
 import "core:encoding/endian"
 import "core:mem"
@@ -13,9 +15,10 @@ RingSlotState :: enum u8 {
 }
 
 RingSlot :: struct {
-	owner:  ^ProtectionDomain,
-	state:  RingSlotState,
-	status: u16,
+	owner:    ^ProtectionDomain,
+	state:    RingSlotState,
+	status:   u16,
+	pinCount: u32,
 }
 
 Ring :: struct {
@@ -24,6 +27,7 @@ Ring :: struct {
 	sq:            syscalls.RingSq,
 	cq:            syscalls.RingCq,
 	authoritySize: u64,
+	pinsPerEntry:  u64,
 	rules:         []syscalls.ContractRule,
 	underlays:     [4]^MemoryUnderlay,
 	mutable:       struct {
@@ -34,6 +38,7 @@ Ring :: struct {
 		slots:      []RingSlot,
 		freeTokens: []u16,
 		freeCount:  u64,
+		pins:       []^MemoryUnderlay,
 	},
 }
 RingPool :: struct {
@@ -74,22 +79,23 @@ ring_pool_write_unlock :: proc "contextless" (g: [3][]byte) {
 	spinlock.rw_write_unlock(&kernelState.ringPool.rwLock, guards[:])
 }
 
-ring_guards :: proc "contextless" (r: ^Ring) -> [3][]byte {
+ring_guards :: proc "contextless" (r: ^Ring) -> [4][]byte {
 	return {
 		mem.ptr_to_bytes(&r.mutable),
 		mem.slice_to_bytes(r.mutable.slots),
 		mem.slice_to_bytes(r.mutable.freeTokens),
+		mem.slice_to_bytes(r.mutable.pins),
 	}
 }
 
 @(deferred_out = ring_unlock)
-ring_lock :: proc "contextless" (r: ^Ring) -> (^Ring, [3][]byte) {
+ring_lock :: proc "contextless" (r: ^Ring) -> (^Ring, [4][]byte) {
 	guards := ring_guards(r)
 	spinlock.lock(&r.lock, guards[:])
 	return r, guards
 }
 
-ring_unlock :: proc "contextless" (r: ^Ring, g: [3][]byte) {
+ring_unlock :: proc "contextless" (r: ^Ring, g: [4][]byte) {
 	guards := g
 	spinlock.unlock(&r.lock, guards[:])
 }
@@ -171,14 +177,22 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	defer if err != .None do delete(freeTokens)
 	for &token, i in freeTokens do token = u16(i)
 
+	pinTotal, pinOverflow := intrinsics.overflow_mul(rd.sq.depth, rd.pinsPerEntry)
+	if pinOverflow do return 0, .InvalidRing
+	pins: []^MemoryUnderlay
+	pins, aErr = make([]^MemoryUnderlay, pinTotal); if aErr != nil do return 0, .OutOfMemory
+	defer if err != .None do delete(pins)
+
 	ring.authorityPtr = (^byte)(uintptr(rd.authorityPtr))
 	ring.sq = rd.sq
 	ring.cq = rd.cq
 	ring.authoritySize = rd.authoritySize
+	ring.pinsPerEntry = rd.pinsPerEntry
 	ring.rules = rules
 	ring.underlays = underlays
 	ring.mutable.slots = slots
 	ring.mutable.freeTokens = freeTokens
+	ring.mutable.pins = pins
 	ring.mutable.freeCount = rd.sq.depth
 	ring.mutable.cqPhase = 1
 
@@ -238,15 +252,24 @@ syscall_ring_submit :: proc(
 		if !user_copy_in_NO_LOCK(caller, slot, entriesPtr + i * ring.sq.entrySize) {
 			entryErr = .InvalidAddress; break
 		}
-		if !contract_run_NO_LOCK(ring.rules, slot, 0, caller) {
+		token := ring.mutable.freeTokens[ring.mutable.freeCount - 1]
+		ppe := ring.pinsPerEntry
+
+		used, ok := contract_run_NO_LOCK(
+			ring.rules,
+			slot,
+			0,
+			caller,
+			ring.mutable.pins[u64(token) * ppe:][:ppe],
+		)
+		if !ok {
 			entryErr = .Denied; break
 		}
 
 		ring.mutable.freeCount -= 1
-		token := ring.mutable.freeTokens[ring.mutable.freeCount]
 		assert(ring.mutable.slots[token].state == .Free)
 		assert(ring.mutable.slots[token].owner == nil)
-		ok := endian.put_u16(slot[ring.sq.tokenOffset:], .Little, token)
+		ok = endian.put_u16(slot[ring.sq.tokenOffset:], .Little, token)
 		assert(ok)
 
 		tail := ring.mutable.sqTail
@@ -260,9 +283,11 @@ syscall_ring_submit :: proc(
 		ok = user_copy_out_NO_LOCK(caller, tokensOutPtr + i * size_of(u16), tokenOut[:])
 		assert(ok)
 
+
 		ring.mutable.slots[token] = {
-			owner = caller,
-			state = .InFlight,
+			owner    = caller,
+			state    = .InFlight,
+			pinCount = used,
 		}
 		ring.mutable.inFlight += 1
 		ring.mutable.sqTail = (tail + 1) % ring.sq.depth
@@ -281,7 +306,7 @@ syscall_ring_submit :: proc(
 
 syscall_ring_reap :: proc(
 	handle: int,
-	tokensPtr, n, outPtr, waitPtr: u64,
+	tokensPtr, n, outPtr: u64,
 ) -> (
 	finished: u64,
 	err: shared.Error,
@@ -299,11 +324,10 @@ syscall_ring_reap :: proc(
 	if n > ring.sq.depth do return 0, .InvalidSize
 	if !user_mapped_range_accessible_NO_LOCK(caller, tokensPtr, n * size_of(u16), false) do return 0, .InvalidAddress
 	if !user_mapped_range_accessible_NO_LOCK(caller, outPtr, n * size_of(syscalls.RingReapEntry), true) do return 0, .InvalidAddress
-	if !user_mapped_range_accessible_NO_LOCK(caller, waitPtr, size_of(syscalls.RingWait), true) do return 0, .InvalidAddress
 
 	ring_lock(ring)
 
-	wait := ring_cq_drain_NO_LOCK(ring)
+	ring_cq_drain_NO_LOCK(ring)
 
 	for i in 0 ..< n {
 		token: [1]u16
@@ -325,9 +349,6 @@ syscall_ring_reap :: proc(
 		ok = user_copy_out_NO_LOCK(caller, outPtr + i * size_of(syscalls.RingReapEntry), entry[:])
 		assert(ok)
 	}
-	waitOut := [1]syscalls.RingWait{wait}
-	ok := user_copy_out_NO_LOCK(caller, waitPtr, waitOut[:]); assert(ok)
-
 	return finished, .None
 }
 
@@ -343,6 +364,8 @@ ring_slot_free_NO_LOCK :: proc(ring: ^Ring, token: u16) {
 	assert(u64(token) < ring.sq.depth)
 	assert(ring.mutable.slots[token].state != .Free)
 	assert(ring.mutable.freeCount < ring.sq.depth)
+	pinCount := ring.mutable.slots[token].pinCount
+	for underlay in ring.mutable.pins[u64(token) * ring.pinsPerEntry:][:pinCount] do memory_underlay_release(underlay)
 	ring.mutable.slots[token] = {}
 	ring.mutable.freeTokens[ring.mutable.freeCount] = token
 	ring.mutable.freeCount += 1
@@ -369,6 +392,36 @@ ring_domain_orphan :: proc(pd: ^ProtectionDomain) {
 		}
 	}
 }
+syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
+	cpu := gs_read_cpustate()
+	grant := &cpu.currentGrant
+	caller := grant.domain
+	assert(caller != nil)
+	assert(grant.saveArea != nil)
+	waitAddr, waitOld: u64
+	{
+		ring_pool_read_lock()
+		domain_read_lock(caller)
+		ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
+		ring_lock(ring)
+		waitAddr, waitOld = ring_cq_drain_NO_LOCK(ring)
+
+		for slot in ring.mutable.slots {
+			if slot.owner == caller && slot.state == .Done do return .None
+		}
+
+	}
+	if waitAddr == 0 do return .None
+	assert(waitAddr % 8 == 0)
+	if intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(waitAddr))) != waitOld do return .None
+	if ah.rdtsc_asm() >= deadline do return .Timeout
+
+	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(u64(uintptr(grant.saveArea))))
+	if saveArea.control.restoring do return .InvalidSaveArea
+	syscall_save_area_store(cpu, saveArea)
+	grant_switch_out(cpu, WaitTarget{addr = waitAddr, oldValue = waitOld, deadline = deadline})
+}
+
 
 syscall_ring_destroy :: proc(handle: int) -> (err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
@@ -383,6 +436,11 @@ syscall_ring_destroy :: proc(handle: int) -> (err: shared.Error) {
 	if ring.mutable.inFlight > 0 do return .Busy
 	if reserve(&kernelState.ringPool.freeSlots, len(kernelState.ringPool.freeSlots) + 1) != nil do return .OutOfMemory
 
+	for slot, token in ring.mutable.slots {
+		if slot.state == .Done do ring_slot_free_NO_LOCK(ring, u16(token))
+	}
+	assert(ring.mutable.freeCount == ring.sq.depth)
+
 	assert(kernelState.ringPool.rings[handle] == ring)
 	kernelState.ringPool.rings[handle] = nil
 	_, aErr := append(&kernelState.ringPool.freeSlots, handle)
@@ -392,6 +450,7 @@ syscall_ring_destroy :: proc(handle: int) -> (err: shared.Error) {
 	delete(ring.rules)
 	delete(ring.mutable.slots)
 	delete(ring.mutable.freeTokens)
+	delete(ring.mutable.pins)
 	free(ring)
 	return .None
 
@@ -418,7 +477,7 @@ ring_resolve_NO_LOCK :: proc(
 	if cap == 0 do return nil, 0, .NoPermission
 	return ring, cap, .None
 }
-ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (wait: syscalls.RingWait) {
+ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (waitAddr, waitOld: u64) {
 	consumed: u64
 
 	for consumed < ring.cq.depth {
@@ -427,7 +486,7 @@ ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (wait: syscalls.RingWait) {
 		word := intrinsics.volatile_load((^u64)(pmm.phys_to_ptr(wordAddr)))
 		phase := u8(word >> ((ring.cq.phaseOffset & 7) * 8 + ring.cq.phaseBit)) & 1
 		if phase != ring.mutable.cqPhase {
-			wait = {wordAddr, word}; break
+			waitAddr, waitOld = wordAddr, word; break
 		}
 		intrinsics.atomic_thread_fence(.Acquire)
 
@@ -464,5 +523,5 @@ ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (wait: syscalls.RingWait) {
 		)
 	}
 	ring_assert_counters_NO_LOCK(ring)
-	return wait
+	return waitAddr, waitOld
 }

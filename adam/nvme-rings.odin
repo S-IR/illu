@@ -57,20 +57,19 @@ nvme_rings_create :: proc(
 
 	rules := nvme.contract_rules(dev.nsid, dev.lbaSize, 0, blockCount)
 
-	_, cqPages := nvme.queue_pair_pages(dev)
 	for i in 0 ..< n {
 		info, qErr := nvme.queue_pair_create(dev, NVME_MSIX_ROW)
 		if qErr == .NvmeIoQueuesExhausted && i > 0 do break
 		if qErr != .None do return rings, qErr
 		authority := u64(uintptr(&rings.authority[u64(i) * authoritySize]))
-		desc := nvme.ring_desc(info, authority, authoritySize, rules[:])
+		desc := nvme.ring_desc(info, authority, authoritySize, rules.rules[:rules.count], 1)
 		handle, cErr := syscalls.syscall_ring_create_userspace(&desc)
 		if cErr != .None {
 			dErr := nvme.queue_pair_destroy(dev, info)
 			assert(dErr == .None)
 			return rings, cErr
 		}
-		rings.v[i] = diskhelpers.NvmeRing{handle, info, cqPages * shared.PAGE_SIZE}
+		rings.v[i] = diskhelpers.NvmeRing{handle, info}
 	}
 	return rings, .None
 }
@@ -84,26 +83,18 @@ nvme_rings_grant :: proc(rings: diskhelpers.NvmeRings, child: int, slots: []u64)
 		assert(ring != {})
 		authoritySize := u64(ring.info.depth - 1)
 		assert(slot <= authoritySize)
-		if count + 2 > len(buf) {
+		if count == len(buf) {
 			syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Add) or_return
 			count = 0
 		}
 		authority := u64(uintptr(&rings.authority[u64(i) * authoritySize]))
-		cq := u64(uintptr(ring.info.cq))
 		buf[count] = {
 			phys    = authority,
 			logical = authority,
 			size    = slot,
 			flags   = {.Write},
 		}
-		buf[count + 1] = {
-			phys     = cq,
-			logical  = cq,
-			size     = ring.cqBytes,
-			pageSize = ._4KB,
-			flags    = {.Present, .NX},
-		}
-		count += 2
+		count += 1
 
 	}
 	if count > 0 do syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Add) or_return

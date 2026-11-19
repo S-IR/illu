@@ -455,7 +455,8 @@ syscall_prot_domain_edit :: proc(
 			if !region_flags_grantable(r.flags, owner.flags) do return .NotOwned
 			if resource_overlaps(target.resources[:], r.phys, r.size) do return .InvalidRegion
 		case .Delete:
-			if _, found := resource_find_exact(target.resources[:], r.phys); !found do return .NotFound
+			_, found := resource_find_exact(target.resources[:], r.phys)
+			if !found do return .NotFound
 		}
 	}
 	if op == .Add && reserve_soa(&target.resources, len(target.resources) + len(regions)) != nil {

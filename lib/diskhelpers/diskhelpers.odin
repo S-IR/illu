@@ -12,7 +12,6 @@ NvmeDisk :: struct {
 NvmeRing :: struct {
 	handle:  int,
 	info:    nvme.QueueInfo,
-	cqBytes: u64,
 }
 NvmeRings :: struct {
 	authority: []byte,

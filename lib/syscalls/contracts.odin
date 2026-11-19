@@ -24,6 +24,7 @@ ContractOp :: enum u8 {
 	Copy,
 	ListR,
 	ListW,
+	Pin,
 }
 
 ContractRule :: struct {

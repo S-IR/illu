@@ -144,7 +144,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	assert(p.capErr == .None && p.capAccepted == 1 && p.capFullErr == .RingFull)
 	assert(p.otherErr == .NoPermission)
 	assert(p.authWriteErr == .None && p.authReadErr == .None && p.authMatch)
-	assert(p.cqReadErr == .None && p.cqWriteErr == .Denied)
+	assert(p.cqReadErr == .NotOwned && p.cqWriteErr == .NotOwned)
 
 	for syscalls.syscall_grant_edit_userspace(child, cpu, FIRSTPE_WEIGHT) == .None do intrinsics.cpu_relax()
 	assert(syscalls.syscall_prot_domain_destroy_userspace(child) == .None)

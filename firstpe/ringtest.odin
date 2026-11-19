@@ -42,13 +42,11 @@ ring_test_cmd :: proc "contextless" (
 ring_test_wait :: proc "contextless" (handle: int, token: u16) -> (status: u16, err: shared.Error) {
 	tokens := [1]u16{token}
 	out: [1]syscalls.RingReapEntry
-	wait: syscalls.RingWait
 	deadline := u64(intrinsics.read_cycle_counter()) + RING_TEST_WAIT_CYCLES
 	for {
-		_ = syscalls.syscall_ring_reap_userspace(handle, tokens[:], out[:], &wait) or_return
+		_ = syscalls.syscall_ring_reap_userspace(handle, tokens[:], out[:]) or_return
 		if out[0].done do return out[0].status, .None
-		if wait.addr == 0 do continue
-		syscalls.syscall_wait_on_userspace((^u64)(uintptr(wait.addr)), wait.old, deadline) or_return
+		syscalls.syscall_ring_wait_userspace(handle, deadline) or_return
 	}
 }
 

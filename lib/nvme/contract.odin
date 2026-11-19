@@ -8,79 +8,125 @@ FLAGS_OFFSET :: 1
 CID_OFFSET :: 2
 MPTR_OFFSET :: 16
 
-CONTRACT_READ_PATH :: 30
-CONTRACT_WRITE_PATH :: 32
-CONTRACT_FLUSH_PATH :: 34
-CONTRACT_DENY :: 36
+CONTRACT_RULES_MAX :: 64
 
-contract_rules :: proc(
-	nsid, lbaSize: u32,
-	lo, hi: u64,
-) -> (
-	rules: [CONTRACT_DENY]syscalls.ContractRule,
-) {
+@(private)
+ZERO :: 7
+@(private)
+TMP :: 2
+@(private)
+CMP :: 3
+@(private)
+ADDR :: 4
+@(private)
+SIZE :: 5
+@(private)
+OPCODE :: 6
+
+ContractRules :: struct {
+	rules: [CONTRACT_RULES_MAX]syscalls.ContractRule,
+	count: int,
+}
+
+@(private)
+emit :: proc(c: ^ContractRules, rule: syscalls.ContractRule) -> (at: int) {
+	assert(c.count < len(c.rules))
+	c.rules[c.count] = rule
+	c.count += 1
+	return c.count - 1
+}
+
+@(private)
+jumps_land_here :: proc(c: ^ContractRules, jumps: ..int) {
+	for j in jumps {
+		assert(j < c.count)
+		assert(c.rules[j].op == .Jeq || c.rules[j].op == .Jne || c.rules[j].op == .Jlt || c.rules[j].op == .Jge)
+		assert(c.rules[j].imm == 0)
+		c.rules[j].imm = u64(c.count)
+	}
+}
+
+contract_rules :: proc(nsid, lbaSize: u32, lo, hi: u64) -> (c: ContractRules) {
 	assert(nsid != 0)
 	assert(math.is_power_of_two(int(lbaSize)))
 	assert(lbaSize >= 512 && lbaSize <= 4096)
 	assert(lo < hi)
 
+	emit(&c, {op = .Imm, a = ZERO, imm = 0})
 
-	rules = [CONTRACT_DENY]syscalls.ContractRule {
-		{op = .Imm, a = 7, imm = 0},
-		{op = .Load8, a = 2, imm = FLAGS_OFFSET},
-		{op = .Jne, a = 2, b = 7, imm = CONTRACT_DENY},
-		{op = .Load32, a = 2, imm = u64(offset_of(Command, namespaceId))},
-		{op = .Imm, a = 3, imm = u64(nsid)},
-		{op = .Jne, a = 2, b = 3, imm = CONTRACT_DENY},
-		{op = .Load64, a = 2, imm = MPTR_OFFSET},
-		{op = .Jne, a = 2, b = 7, imm = CONTRACT_DENY},
-		{op = .Load64, a = 2, imm = u64(offset_of(Command, dataAddr2))},
-		{op = .Jne, a = 2, b = 7, imm = CONTRACT_DENY},
-		{op = .Load64, a = 4, imm = u64(offset_of(Command, dataAddr))},
-		{op = .Load8, a = 6, imm = 0},
-		{op = .Imm, a = 3, imm = u64(IoOpcode.Flush)},
-		{op = .Jeq, a = 6, b = 3, imm = CONTRACT_FLUSH_PATH},
-		{
-			op = .Load16,
-			a = 2,
-			imm = u64(offset_of(Command, args) + offset_of(IoArgs, blockCountMinus1)),
-		},
-		{op = .Jne, a = 2, b = 7, imm = CONTRACT_DENY},
-		{op = .Load64, a = 2, imm = u64(offset_of(Command, args) + offset_of(IoArgs, startBlock))},
-		{op = .Imm, a = 3, imm = lo},
-		{op = .Jlt, a = 2, b = 3, imm = CONTRACT_DENY},
-		{op = .Imm, a = 3, imm = hi},
-		{op = .Jge, a = 2, b = 3, imm = CONTRACT_DENY},
-		{op = .Imm, a = 3, imm = shared.PAGE_SIZE - 1},
-		{op = .And, a = 3, b = 4},
-		{op = .Jne, a = 3, b = 7, imm = CONTRACT_DENY},
-		{op = .Imm, a = 5, imm = u64(lbaSize)},
-		{op = .Imm, a = 3, imm = u64(IoOpcode.Read)},
-		{op = .Jeq, a = 6, b = 3, imm = CONTRACT_READ_PATH},
-		{op = .Imm, a = 3, imm = u64(IoOpcode.Write)},
-		{op = .Jeq, a = 6, b = 3, imm = CONTRACT_WRITE_PATH},
-		{op = .Jeq, a = 7, b = 7, imm = CONTRACT_DENY},
-		{op = .HasPermW, a = 4, b = 5},
-		{op = .Accept},
-		{op = .HasPermR, a = 4, b = 5},
-		{op = .Accept},
-		{op = .Jne, a = 4, b = 7, imm = CONTRACT_DENY},
-		{op = .Accept},
-	}
-	assert(
-		rules[CONTRACT_READ_PATH].op == .HasPermW &&
-		rules[CONTRACT_WRITE_PATH].op == .HasPermR &&
-		rules[CONTRACT_FLUSH_PATH].op == .Jne,
+	emit(&c, {op = .Load8, a = TMP, imm = FLAGS_OFFSET})
+	flagsSet := emit(&c, {op = .Jne, a = TMP, b = ZERO})
+
+	emit(&c, {op = .Load32, a = TMP, imm = u64(offset_of(Command, namespaceId))})
+	emit(&c, {op = .Imm, a = CMP, imm = u64(nsid)})
+	wrongNamespace := emit(&c, {op = .Jne, a = TMP, b = CMP})
+
+	emit(&c, {op = .Load64, a = TMP, imm = MPTR_OFFSET})
+	metadataSet := emit(&c, {op = .Jne, a = TMP, b = ZERO})
+
+	emit(&c, {op = .Load64, a = TMP, imm = u64(offset_of(Command, dataAddr2))})
+	prp2Set := emit(&c, {op = .Jne, a = TMP, b = ZERO})
+
+	emit(&c, {op = .Load64, a = ADDR, imm = u64(offset_of(Command, dataAddr))})
+	emit(&c, {op = .Load8, a = OPCODE, imm = 0})
+	emit(&c, {op = .Imm, a = CMP, imm = u64(IoOpcode.Flush)})
+	isFlush := emit(&c, {op = .Jeq, a = OPCODE, b = CMP})
+
+	emit(&c, {op = .Load16, a = TMP, imm = u64(offset_of(Command, args) + offset_of(IoArgs, blockCountMinus1))})
+	multiBlock := emit(&c, {op = .Jne, a = TMP, b = ZERO})
+
+	emit(&c, {op = .Load64, a = TMP, imm = u64(offset_of(Command, args) + offset_of(IoArgs, startBlock))})
+	emit(&c, {op = .Imm, a = CMP, imm = lo})
+	belowLo := emit(&c, {op = .Jlt, a = TMP, b = CMP})
+	emit(&c, {op = .Imm, a = CMP, imm = hi})
+	aboveHi := emit(&c, {op = .Jge, a = TMP, b = CMP})
+
+	emit(&c, {op = .Imm, a = CMP, imm = shared.PAGE_SIZE - 1})
+	emit(&c, {op = .And, a = CMP, b = ADDR})
+	unaligned := emit(&c, {op = .Jne, a = CMP, b = ZERO})
+
+	emit(&c, {op = .Imm, a = SIZE, imm = u64(lbaSize)})
+	emit(&c, {op = .Imm, a = CMP, imm = u64(IoOpcode.Read)})
+	isRead := emit(&c, {op = .Jeq, a = OPCODE, b = CMP})
+	emit(&c, {op = .Imm, a = CMP, imm = u64(IoOpcode.Write)})
+	isWrite := emit(&c, {op = .Jeq, a = OPCODE, b = CMP})
+	unknownOpcode := emit(&c, {op = .Jeq, a = ZERO, b = ZERO})
+
+	jumps_land_here(&c, isRead)
+	emit(&c, {op = .HasPermW, a = ADDR, b = SIZE})
+	emit(&c, {op = .Pin, a = ADDR, b = SIZE})
+	emit(&c, {op = .Accept})
+
+	jumps_land_here(&c, isWrite)
+	emit(&c, {op = .HasPermR, a = ADDR, b = SIZE})
+	emit(&c, {op = .Pin, a = ADDR, b = SIZE})
+	emit(&c, {op = .Accept})
+
+	jumps_land_here(&c, isFlush)
+	flushWithData := emit(&c, {op = .Jne, a = ADDR, b = ZERO})
+	emit(&c, {op = .Accept})
+
+	jumps_land_here(
+		&c,
+		flagsSet,
+		wrongNamespace,
+		metadataSet,
+		prp2Set,
+		multiBlock,
+		belowLo,
+		aboveHi,
+		unaligned,
+		unknownOpcode,
+		flushWithData,
 	)
-
-	return rules
-
+	return c
 }
 ring_desc :: proc(
 	info: QueueInfo,
 	authorityPtr: u64,
 	authoritySize: u64,
 	rules: []syscalls.ContractRule,
+	pinsPerEntry: u64,
 ) -> syscalls.RingDesc {
 	assert(authorityPtr != 0)
 	assert(authoritySize >= 1 && authoritySize < u64(info.depth))
@@ -109,5 +155,6 @@ ring_desc :: proc(
 		authoritySize = authoritySize,
 		rulesPtr = u64(uintptr(raw_data(rules))),
 		rulesCount = u64(len(rules)),
+		pinsPerEntry = pinsPerEntry,
 	}
 }

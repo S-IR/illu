@@ -12,7 +12,7 @@ test_kernel_init :: proc() -> (backing: []byte) {
 	k := &kernelState
 	k^ = {}
 	words := (TEST_RAM_PAGES + 63) / 64
-	bitmapPages := pmm.pages_needed(words * size_of(u64))
+	bitmapPages := pmm.pages_needed(u64(words) * size_of(u64))
 	k.pmm.totalPages = TEST_RAM_PAGES
 	k.pmm.bitmap = slice.from_ptr((^u64)(pmm.phys_to_ptr(shared.PAGE_SIZE)), words)
 	assert(1 + bitmapPages < TEST_RAM_PAGES)

@@ -92,7 +92,8 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 		if resource_contracted(res) {
 			rules := res.contract.w if dir == .Write else res.contract.r
 			if len(rules) == 0 do return .Denied
-			if !contract_run_NO_LOCK(rules, slot, dst - res.phys, caller) do return .Denied
+			_, ok := contract_run_NO_LOCK(rules, slot, dst - res.phys, caller, nil)
+			if !ok do return .Denied
 		} else {
 			if dir == .Write && .Write not_in res.flags do return .Denied
 		}
@@ -172,6 +173,9 @@ contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool
 			if rule.a >= 8 || rule.b >= 8 || rule.imm != 0 do return false
 		case .Copy, .ListR, .ListW:
 			return false
+		case .Pin:
+			if rule.a >= 8 || rule.b >= 8 do return false
+			if rule.imm != 0 do return false
 		case:
 			return false
 		}
@@ -184,8 +188,13 @@ contract_run_NO_LOCK :: proc(
 	slot: []u8,
 	dstOffset: u64,
 	domain: ^ProtectionDomain,
-) -> bool {
+	pins: []^MemoryUnderlay,
+) -> (
+	used: u32,
+	ok: bool,
+) {
 	assert(len(slot) <= syscalls.CONTRACT_ACCESS_MAX)
+	defer if !ok do for underlay in pins[:used] do memory_underlay_release(underlay)
 	r: [8]u64
 	r[0] = dstOffset
 	r[1] = u64(len(slot))
@@ -196,41 +205,41 @@ contract_run_NO_LOCK :: proc(
 		next := pc + 1
 		switch rule.op {
 		case .Load8:
-			if rule.imm + 1 > u64(len(slot)) do return false
+			if rule.imm + 1 > u64(len(slot)) do return used, false
 			r[rule.a] = u64(slot[rule.imm])
 		case .Load16:
-			if rule.imm + 2 > u64(len(slot)) do return false
-			v, ok := endian.get_u16(slot[rule.imm:], .Little)
-			assert(ok)
+			if rule.imm + 2 > u64(len(slot)) do return used, false
+			v, got := endian.get_u16(slot[rule.imm:], .Little)
+			assert(got)
 			r[rule.a] = u64(v)
 		case .Load32:
-			if rule.imm + 4 > u64(len(slot)) do return false
-			v, ok := endian.get_u32(slot[rule.imm:], .Little)
-			assert(ok)
+			if rule.imm + 4 > u64(len(slot)) do return used, false
+			v, got := endian.get_u32(slot[rule.imm:], .Little)
+			assert(got)
 			r[rule.a] = u64(v)
 		case .Load64:
-			if rule.imm + 8 > u64(len(slot)) do return false
-			v, ok := endian.get_u64(slot[rule.imm:], .Little)
-			assert(ok)
+			if rule.imm + 8 > u64(len(slot)) do return used, false
+			v, got := endian.get_u64(slot[rule.imm:], .Little)
+			assert(got)
 			r[rule.a] = v
 		case .Store64:
-			if rule.imm + 8 > u64(len(slot)) do return false
-			ok := endian.put_u64(slot[rule.imm:], .Little, r[rule.a])
-			assert(ok)
+			if rule.imm + 8 > u64(len(slot)) do return used, false
+			got := endian.put_u64(slot[rule.imm:], .Little, r[rule.a])
+			assert(got)
 		case .Imm:
 			r[rule.a] = rule.imm
 		case .Add:
 			overflown: bool
 			r[rule.a], overflown = intrinsics.overflow_add(r[rule.a], r[rule.b])
-			if overflown do return false
+			if overflown do return used, false
 		case .Sub:
-			if r[rule.b] > r[rule.a] do return false
+			if r[rule.b] > r[rule.a] do return used, false
 			r[rule.a] -= r[rule.b]
 		case .Shl:
-			if r[rule.b] >= 64 || (r[rule.a] << r[rule.b]) >> r[rule.b] != r[rule.a] do return false
+			if r[rule.b] >= 64 || (r[rule.a] << r[rule.b]) >> r[rule.b] != r[rule.a] do return used, false
 			r[rule.a] <<= r[rule.b]
 		case .Shr:
-			if r[rule.b] >= 64 do return false
+			if r[rule.b] >= 64 do return used, false
 			r[rule.a] >>= r[rule.b]
 		case .And:
 			r[rule.a] &= r[rule.b]
@@ -242,11 +251,15 @@ contract_run_NO_LOCK :: proc(
 			if r[rule.a] < r[rule.b] do next = int(rule.imm)
 		case .Jge:
 			if r[rule.a] >= r[rule.b] do next = int(rule.imm)
-
+		case .Pin:
+			if !user_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], false) do return used, false
+			pinned, fits := resource_range_pin_NO_LOCK(domain, r[rule.a], r[rule.b], pins[used:])
+			if !fits do return used, false
+			used += u32(pinned)
 		case .HasPermR, .HasPermW:
-			if !user_mapped_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], rule.op == .HasPermW) do return false
+			if !user_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], rule.op == .HasPermW) do return used, false
 		case .Accept:
-			return true
+			return used, true
 		case .Copy, .ListR, .ListW:
 			unreachable()
 		case:
@@ -255,7 +268,7 @@ contract_run_NO_LOCK :: proc(
 		assert(next > pc)
 		pc = next
 	}
-	return false
+	return used, false
 }
 
 contract_rules_free :: proc(c: ^ContractRules) {

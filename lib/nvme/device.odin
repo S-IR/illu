@@ -7,6 +7,7 @@ Device :: struct {
 	regs:        Controller,
 	cap:         CAP,
 	admin:       AdminQueue,
+	adminPages:  []byte,
 	nsid:        u32,
 	lbaSize:     u32,
 	queueDepth:  u32,
@@ -125,4 +126,13 @@ admin_execute_command :: proc(n: ^Device, cmd: Command) -> (result: u32, err: sh
 	}
 	ah.mmio_write_u32(doorbell(n.regs, n.cap, 0, true), q.cqHead)
 	return done.result, .None if completion_ok(done) else .NvmeFailed
+}
+
+device_destroy :: proc(device: ^Device) -> shared.Error {
+	for qid in 1 ..= int(device.queueCount) do assert(!bit_array.get(&device.usedQids, qid))
+	controller_disable(device.regs, device.cap) or_return
+	delete(device.adminPages)
+	bit_array.destroy(&device.usedQids)
+	device^ = {}
+	return .None
 }

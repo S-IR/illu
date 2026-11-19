@@ -113,7 +113,7 @@ Rule: always pick the exokernel design unless it is moronic. The kernel does pro
 ## DMA safety (notes, not decided)
 
 - A contract checks PRP perms at submit. The device writes later. If a domain frees or drops a buffer while its command is in flight, the page can be reused by another domain, and the DMA lands in that domain's memory.
-- So pins (updates.md 1.3) must cover PRP targets, not only ring memory. ring_destroy's `.Busy` only protects ring memory.
+- Pins (contracts.md PINS) keep PRP target memory alive until the device is done. Revoke is not instant for in-flight IO.
 - IOMMU (VT-d) as a second layer: a device can only DMA into memory granted to that device. Then a contract bug can't corrupt the whole machine.
 
 ## Windows compat (notes, not decided)

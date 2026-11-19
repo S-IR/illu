@@ -72,6 +72,8 @@ syscall_ring_reap:
 
 SYSCALL_STUB  syscall_ring_destroy, 12
 
+SYSCALL_STUB  syscall_ring_wait, 13
+
 .global cpu_current_index
 cpu_current_index:
     rdtscp

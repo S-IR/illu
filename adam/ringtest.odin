@@ -80,7 +80,6 @@ ring_test :: proc() {
 	evil := [1]RingTestEntry{{value = 7}}
 	tokens: [4]u16
 	out: [4]syscalls.RingReapEntry
-	wait: syscalls.RingWait
 	accepted, finished: u64
 
 	accepted, err = syscalls.syscall_ring_submit_userspace(handle, evil[:], tokens[:])
@@ -90,13 +89,12 @@ ring_test :: proc() {
 	assert(err == .None && accepted == 1)
 	assert(page.sq[0].token == tokens[0] && page.sq[0].value == 42 && page.sqDoorbell == 1)
 
-	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:], &wait)
+	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:])
 	assert(err == .None && finished == 0 && !out[0].done)
-	assert(wait.addr == u64(uintptr(&page.cq[0])) + 8)
 	assert(syscalls.syscall_ring_destroy_userspace(handle) == .Busy)
 
 	ring_test_complete(&page.cq[0], tokens[0], 5, 1)
-	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:], &wait)
+	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:])
 	assert(err == .None && finished == 1 && out[0].done && out[0].status == 5 << 1 | 1)
 	assert(page.cqDoorbell == 1)
 
@@ -106,16 +104,16 @@ ring_test :: proc() {
 	assert(err == .RingFull && accepted == 0)
 
 	for i in 0 ..< 3 do ring_test_complete(&page.cq[i + 1], tokens[i], 0, 1)
-	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:3], out[:], &wait)
+	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:3], out[:])
 	assert(err == .None && finished == 3)
-	assert(page.cqDoorbell == 0 && wait.addr == u64(uintptr(&page.cq[0])) + 8)
+	assert(page.cqDoorbell == 0)
 
-	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:3], out[:], &wait)
+	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:3], out[:])
 	assert(err == .None && finished == 0)
 
 	assert(syscalls.syscall_ring_destroy_userspace(handle) == .None)
 	assert(syscalls.syscall_ring_destroy_userspace(handle) == .InvalidHandle)
-	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:], &wait)
+	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:])
 	assert(err == .InvalidHandle)
 
 	assert(syscalls.mem_free_userspace(u64(uintptr(addr))) == .None)

@@ -1,6 +1,5 @@
 package nvme
 
-import "../alloc"
 import "../clock"
 import "../pci"
 import "../shared"
@@ -48,6 +47,7 @@ init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: s
 
 	device.regs = regs
 	device.cap = cap
+	device.adminPages = pagesBuf
 	device.queueDepth = u32(cap.mqes) + 1
 	assert(device.queueDepth >= 2)
 	device.admin = {

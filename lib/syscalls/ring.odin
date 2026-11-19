@@ -17,6 +17,7 @@ RingDesc :: struct {
 	authoritySize: u64,
 	rulesPtr:      u64,
 	rulesCount:    u64,
+	pinsPerEntry:  u64,
 }
 
 RingReapEntry :: struct {
@@ -24,10 +25,6 @@ RingReapEntry :: struct {
 	done:   bool,
 }
 #assert(size_of(RingReapEntry) == 4)
-
-RingWait :: struct {
-	addr, old: u64,
-}
 
 when !ODIN_TEST && !KERNEL_BUILD {
 	syscall_ring_create_userspace :: proc "contextless" (
@@ -62,7 +59,6 @@ when !ODIN_TEST && !KERNEL_BUILD {
 		handle: int,
 		tokens: []u16,
 		out: []RingReapEntry,
-		wait: ^RingWait,
 	) -> (
 		finished: u64,
 		err: shared.Error,
@@ -73,9 +69,15 @@ when !ODIN_TEST && !KERNEL_BUILD {
 			u64(uintptr(raw_data(tokens))),
 			u64(len(tokens)),
 			u64(uintptr(raw_data(out))),
-			u64(uintptr(wait)),
 		)
 		return rawFinished, shared.Error(rawErr)
+	}
+
+	syscall_ring_wait_userspace :: proc "contextless" (
+		handle: int,
+		deadline: u64,
+	) -> shared.Error {
+		return shared.Error(syscall_ring_wait(handle, deadline))
 	}
 
 	syscall_ring_destroy_userspace :: proc "contextless" (handle: int) -> shared.Error {
