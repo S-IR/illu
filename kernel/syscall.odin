@@ -54,7 +54,7 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 
 	domain_write_lock(domain)
 
-	assert(!resource_overlaps(domain.resources[:], allocatedPhys, totalBytes))
+	assert(!resource_overlaps(domain_resources(domain), allocatedPhys, totalBytes))
 	for r, i in regions {
 		regionPhys := allocatedPhys + offsetsBuf[i]
 		assert(regionPhys % lmem.page_bytes(r.pageSize) == 0)
@@ -66,7 +66,7 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 		}
 		if .Present in r.flags && !region_mappable(domain.pml4, region) do return 0, .AddressInUse
 	}
-	if reserve_soa(&domain.resources, len(domain.resources) + len(regions)) != nil do return 0, .OutOfMemory
+	if resource_table_room(domain) < u64(len(regions)) do return 0, .TableFull
 
 	underlay := memory_underlay_create(allocatedPhys, totalBytes, .AllocatedRAM)
 	for _ in 1 ..< len(regions) do memory_underlay_increment(underlay)
@@ -83,8 +83,8 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 			flags    = flags,
 			underlay = underlay,
 		}
-		_, inserted := resource_insert(&domain.resources, resource)
-		assert(inserted)
+		_, insertErr := resource_insert(domain, resource)
+		assert(insertErr == .None)
 		if .Present in flags do resource_map(domain.pml4, resource, &detached)
 	}
 	if len(detached) > 0 do tlbGen = domain_tlb_invalidate(domain)
@@ -104,7 +104,7 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		addr, mmapErr := syscall_mmap(a1, a2)
 		return u64(mmapErr), addr
 	case .ProtDomainCreate:
-		handle, err := syscall_prot_domain_create((^byte)(uintptr(a1)), a2, a3)
+		handle, err := syscall_prot_domain_create((^byte)(uintptr(a1)), a2, a3, a4, a5)
 		return u64(err), transmute(u64)handle
 	case .ProtDomainEdit:
 		return u64(syscall_prot_domain_edit(transmute(int)a1, a2, a3, a4)), 0
@@ -137,6 +137,8 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		return u64(syscall_ring_destroy(transmute(int)a1)), 0
 	case .RingWait:
 		return u64(syscall_ring_wait(transmute(int)a1, a2)), 0
+	case .ProtDomainSupply:
+		return u64(syscall_prot_domain_supply(transmute(int)a1, a2, a3, a4)), 0
 
 	case .DebugPrint:
 		domain := cpu.currentGrant.domain

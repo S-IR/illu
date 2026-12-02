@@ -6,28 +6,10 @@ import "pmm"
 import "print"
 
 
-MemoryResourceFlag :: enum {
-	Volatile,
-	InterruptSource,
-}
-
-MemoryResourceFlags :: bit_set[MemoryResourceFlag;u8]
-
-MemoryResource :: struct {
-	phys:          u64,
-	logical:       u64,
-	size:          u64,
-	flags:         lmem.PageFlags,
-	pageSize:      lmem.PageSize,
-	resourceFlags: MemoryResourceFlags,
-	contract:      ^ContractRules,
-	underlay:      ^MemoryUnderlay,
-}
-#assert(size_of(MemoryResource) <= 64)
-
-ContractRules :: struct {
-	r, w: []syscalls.ContractRule,
-}
+MemoryResourceFlag :: syscalls.MemoryResourceFlag
+MemoryResourceFlags :: syscalls.MemoryResourceFlags
+MemoryResource :: syscalls.MemoryResource
+ContractRules :: syscalls.ContractRules
 
 resource_init :: proc(
 	phys, size: u64,

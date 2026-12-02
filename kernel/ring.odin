@@ -149,9 +149,9 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 		}
 
 		for r, i in ranges {
-			idx, ok := resource_find_containing(caller.resources[:], r.phys)
+			idx, ok := resource_find_containing(domain_resources(caller), r.phys)
 			if !ok do return 0, .NotOwned
-			res := caller.resources[idx]
+			res := domain_resources(caller)[idx]
 			end, overflow := intrinsics.overflow_add(r.phys, r.size)
 			if overflow || end > res.phys + res.size do return 0, .NotOwned
 			if resource_contracted(res) do return 0, .NotOwned

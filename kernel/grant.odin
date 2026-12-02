@@ -197,11 +197,12 @@ grant_spawn :: proc(
 	if weight == 0 || weight > domain.weightFree do return .InsufficientWeight
 	saveAreaAddr := u64(uintptr(saveArea))
 	if !user_mapped_range_accessible_NO_LOCK(domain, saveAreaAddr, size_of(userschedule.UserSaveArea), true) do return .InvalidSaveArea
-	ownerIdx, owned := resource_find_containing(domain.resources[:], saveAreaAddr)
+	resources := domain_resources(domain)
+	ownerIdx, owned := resource_find_containing(resources, saveAreaAddr)
 	assert(owned)
-	ownerEnd := domain.resources.phys[ownerIdx] + domain.resources.size[ownerIdx]
+	ownerEnd := resources.phys[ownerIdx] + resources.size[ownerIdx]
 	if saveAreaAddr + size_of(userschedule.UserSaveArea) > ownerEnd do return .InvalidSaveArea
-	saveAreaUnderlay := domain.resources.underlay[ownerIdx]
+	saveAreaUnderlay := resources.underlay[ownerIdx]
 
 	info := cpu_info(cpu)
 	if !intrinsics.atomic_load(&info.online) do return .InvalidCpu

@@ -2,6 +2,10 @@ package syscalls
 import "../shared"
 
 CONTRACT_ACCESS_MAX :: 64
+
+ContractRules :: struct {
+	r, w: []ContractRule,
+}
 ContractOp :: enum u8 {
 	Load8,
 	Load16,

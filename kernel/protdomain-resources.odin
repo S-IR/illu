@@ -1,5 +1,6 @@
 package kernel
 import "../lib/lmem"
+import "../lib/shared"
 import "../lib/spinlock"
 import "../lib/syscalls"
 import "../lib/userschedule"
@@ -64,18 +65,69 @@ mem_region_valid :: proc "contextless" (r: syscalls.MemRegion) -> bool {
 	cpuInfoBytes := cpu_infos_bytes(int(CpuInfos.cpuCount))
 	return !resource_ranges_overlap(r.logical, r.size, userschedule.CPU_INFO_ADDR, cpuInfoBytes)
 }
+domain_resources :: proc "contextless" (domain: ^ProtectionDomain) -> #soa[]MemoryResource {
+	header := resource_table_header(domain)
+	return resource_slots(header)[:header.count]
+}
+resource_slots :: proc "contextless" (
+	header: ^syscalls.ResourceTableHeader,
+) -> #soa[]MemoryResource {
+	start := uintptr(header) + size_of(syscalls.ResourceTableHeader)
+	capacity := uintptr(header.capacity)
+	set_column :: #force_inline proc "contextless" (
+		column: ^[^]$T,
+		start, capacity, fieldOffset: uintptr,
+	) {
+		column^ = ([^]T)(start + capacity * fieldOffset)
+	}
 
-resources_backing_bytes :: proc "contextless" (resources: ^#soa[dynamic]MemoryResource) -> []u8 {
-	FIELDS :: intrinsics.type_struct_field_count(MemoryResource)
-	capacity := cap(resources^)
-	if capacity == 0 do return nil
-	columns := ([^]uintptr)(resources)[:FIELDS]
-	for i in 1 ..< FIELDS do assert_contextless(columns[i] > columns[i - 1])
-	info := runtime.type_info_base(type_info_of(MemoryResource)).variant.(runtime.Type_Info_Struct)
-	end := columns[FIELDS - 1] + uintptr(capacity * info.types[FIELDS - 1].size)
-	return ([^]u8)(rawptr(columns[0]))[:end - columns[0]]
+	SoaView :: struct {
+		phys:          [^]u64,
+		logical:       [^]u64,
+		size:          [^]u64,
+		flags:         [^]lmem.PageFlags,
+		contract:      [^]^ContractRules,
+		underlay:      [^]^MemoryUnderlay,
+		pageSize:      [^]lmem.PageSize,
+		resourceFlags: [^]MemoryResourceFlags,
+		len:           int,
+	}
+	#assert(size_of(SoaView) == size_of(#soa[]MemoryResource))
+
+	view := SoaView {
+		len = int(header.capacity),
+	}
+	set_column(&view.phys, start, capacity, offset_of(MemoryResource, phys))
+	set_column(&view.logical, start, capacity, offset_of(MemoryResource, logical))
+	set_column(&view.size, start, capacity, offset_of(MemoryResource, size))
+	set_column(&view.flags, start, capacity, offset_of(MemoryResource, flags))
+	set_column(&view.contract, start, capacity, offset_of(MemoryResource, contract))
+	set_column(&view.underlay, start, capacity, offset_of(MemoryResource, underlay))
+	set_column(&view.pageSize, start, capacity, offset_of(MemoryResource, pageSize))
+	set_column(&view.resourceFlags, start, capacity, offset_of(MemoryResource, resourceFlags))
+	return transmute(#soa[]MemoryResource)view
 }
 
+resource_table_bytes :: proc "contextless" (domain: ^ProtectionDomain) -> []byte {
+	header := resource_table_header(domain)
+	bytes :=
+		size_of(syscalls.ResourceTableHeader) + u64(header.capacity) * syscalls.RESOURCE_ROW_BYTES
+	return ([^]byte)(header)[:bytes]
+}
+resource_table_header :: proc "contextless" (
+	domain: ^ProtectionDomain,
+) -> ^syscalls.ResourceTableHeader {
+	assert_contextless(domain.tablePhys != 0)
+	header := (^syscalls.ResourceTableHeader)(pmm.phys_to_ptr(domain.tablePhys))
+	assert_contextless(header.version == syscalls.RESOURCE_TABLE_VERSION)
+	assert_contextless(header.count <= u64(header.capacity))
+	return header
+}
+resource_table_room :: proc "contextless" (domain: ^ProtectionDomain) -> u64 {
+	header := resource_table_header(domain)
+	return u64(header.capacity) - header.count
+
+}
 resource_upper_bound :: proc "contextless" (resources: #soa[]MemoryResource, phys: u64) -> int {
 	low, high := 0, len(resources)
 	for low < high {
@@ -114,9 +166,6 @@ resource_find_containing :: proc "contextless" (
 	return idx, true
 }
 
-// Callers dereference phys directly. Without meltdown isolation that happens on the
-// domain's page tables, so a domain's own logical mapping at phys can redirect the
-// access. Safe: domains can only map memory they own, so it only hits itself.
 user_mapped_range_accessible_NO_LOCK :: proc "contextless" (
 	domain: ^ProtectionDomain,
 	phys, size: u64,
@@ -125,10 +174,11 @@ user_mapped_range_accessible_NO_LOCK :: proc "contextless" (
 	if size == 0 || phys + size < phys do return false
 	end := phys + size
 	covered := phys
-	idx := resource_upper_bound(domain.resources[:], phys) - 1
+	resources := domain_resources(domain)
+	idx := resource_upper_bound(resources, phys) - 1
 	for covered < end {
-		if idx < 0 || idx >= len(domain.resources) do return false
-		resource := domain.resources[idx]
+		if idx < 0 || idx >= len(resources) do return false
+		resource := resources[idx]
 		if covered < resource.phys || covered >= resource.phys + resource.size do return false
 		if .Present not_in resource.flags || .Volatile in resource.resourceFlags do return false
 		if write && .Write not_in resource.flags do return false
@@ -145,10 +195,11 @@ user_range_accessible_NO_LOCK :: proc "contextless" (
 	if size == 0 || phys + size < phys do return false
 	end := phys + size
 	covered := phys
-	idx := resource_upper_bound(domain.resources[:], phys) - 1
+	resources := domain_resources(domain)
+	idx := resource_upper_bound(resources, phys) - 1
 	for covered < end {
-		if idx < 0 || idx >= len(domain.resources) do return false
-		resource := domain.resources[idx]
+		if idx < 0 || idx >= len(resources) do return false
+		resource := resources[idx]
 		if covered < resource.phys || covered >= resource.phys + resource.size do return false
 		if resource_contracted(resource) do return false
 		if write && .Write not_in resource.flags do return false
@@ -166,10 +217,11 @@ user_range_covered_NO_LOCK :: proc "contextless" (
 ) {
 	if size == 0 || phys + size < phys do return 0
 	end := phys + size
-	for idx := max(resource_upper_bound(domain.resources[:], phys) - 1, 0);
-	    idx < len(domain.resources) && domain.resources[idx].phys < end;
+	resources := domain_resources(domain)
+	for idx := max(resource_upper_bound(resources, phys) - 1, 0);
+	    idx < len(resources) && resources[idx].phys < end;
 	    idx += 1 {
-		resource := domain.resources[idx]
+		resource := resources[idx]
 		if resource_contracted(resource) do continue
 		if write && .Write not_in resource.flags do continue
 		lo := max(phys, resource.phys)
@@ -196,35 +248,77 @@ resource_overlaps :: proc "contextless" (
 }
 
 resource_insert :: proc(
-	resources: ^#soa[dynamic]MemoryResource,
+	domain: ^ProtectionDomain,
 	resource: MemoryResource,
 ) -> (
 	idx: int,
-	inserted: bool,
+	err: shared.Error,
 ) {
-	if resource.size == 0 do return -1, false
-	if resource.phys + resource.size < resource.phys do return -1, false
-	if resource_overlaps(resources[:], resource.phys, resource.size) do return -1, false
-	idx = resource_upper_bound(resources[:], resource.phys)
-	injected, err := inject_at_elem_soa(resources, idx, resource)
-	if err != nil do return -1, false
-	assert(injected)
-	return idx, true
+	header := resource_table_header(domain)
+	slots := resource_slots(header)
+	resources := slots[:header.count]
+	if resource.size == 0 do return -1, .InvalidRegion
+	if resource.phys + resource.size < resource.phys do return -1, .InvalidRegion
+	if resource_overlaps(resources, resource.phys, resource.size) do return -1, .InvalidRegion
+	idx = resource_upper_bound(resources, resource.phys)
+	if header.count == u64(header.capacity) do return -1, .TableFull
+	assert(idx >= 0 && idx <= int(header.count))
+
+	{
+		resource_table_write_begin(header)
+		defer resource_table_write_end(header)
+		for i := int(header.count); i > idx; i -= 1 {
+			slots[i] = slots[i - 1]
+		}
+		slots[idx] = resource
+		header.count += 1
+	}
+	assert(idx == 0 || slots.phys[idx - 1] < resource.phys)
+	assert(idx == int(header.count) - 1 || resource.phys < slots.phys[idx + 1])
+
+	return idx, .None
 }
 
 resource_remove :: proc(
-	resources: ^#soa[dynamic]MemoryResource,
+	domain: ^ProtectionDomain,
 	phys: u64,
 ) -> (
 	removed: MemoryResource,
 	found: bool,
 ) {
-	idx, exact := resource_find_exact(resources[:], phys)
-	if !exact do return {}, false
-	removed = resources[idx]
-	ordered_remove_soa(resources, idx)
+
+	header := resource_table_header(domain)
+	slots := resource_slots(header)
+	idx: int
+	idx, found = resource_find_exact(slots[:header.count], phys)
+	if !found do return {}, false
+	removed = slots[idx]
+
+	{
+		resource_table_write_begin(header)
+		defer resource_table_write_end(header)
+
+		for i in idx ..< int(header.count) - 1 {
+			slots[i] = slots[i + 1]
+		}
+		header.count -= 1
+
+	}
+	assert(idx == int(header.count) || slots.phys[idx] > removed.phys)
 	return removed, true
 }
+
+resource_supply_NO_LOCK :: proc(
+	caller: ^ProtectionDomain,
+	phys, size: u64,
+) -> (
+	underlay: ^MemoryUnderlay,
+	err: shared.Error,
+) {
+	// TODO: exact row == one whole underlay, refs == 1, .Write, not contracted. drop .Write (remap + shootdown if .Present). increment underlay
+	return
+}
+
 resource_range_pin_NO_LOCK :: proc(
 	domain: ^ProtectionDomain,
 	phys, size: u64,
@@ -234,17 +328,26 @@ resource_range_pin_NO_LOCK :: proc(
 	ok: bool,
 ) {
 	assert(size > 0 && phys + size > phys)
-	first := resource_upper_bound(domain.resources[:], phys) - 1
+	resources := domain_resources(domain)
+	first := resource_upper_bound(resources, phys) - 1
 	assert(first >= 0)
-	assert(domain.resources.phys[first] <= phys)
+	assert(resources.phys[first] <= phys)
 	end := phys + size
 	last := first
-	for last < len(domain.resources) && domain.resources.phys[last] < end do last += 1
+	for last < len(resources) && resources.phys[last] < end do last += 1
 	if last - first > len(pins) do return 0, false
 	for idx in first ..< last {
-		underlay := domain.resources.underlay[idx]
+		underlay := resources.underlay[idx]
 		memory_underlay_increment(underlay)
 		pins[idx - first] = underlay
 	}
 	return last - first, true
+}
+resource_table_write_begin :: proc "contextless" (header: ^syscalls.ResourceTableHeader) {
+	old := intrinsics.atomic_add(&header.seq, 1)
+	assert_contextless(old % 2 == 0)
+}
+resource_table_write_end :: proc "contextless" (header: ^syscalls.ResourceTableHeader) {
+	old := intrinsics.atomic_add(&header.seq, 1)
+	assert_contextless(old % 2 == 1)
 }

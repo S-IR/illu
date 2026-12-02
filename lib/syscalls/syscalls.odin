@@ -38,6 +38,7 @@ Syscall :: enum u64 {
 	RingReap,
 	RingDestroy,
 	RingWait,
+	ProtDomainSupply,
 	DebugPrint = ILLU_SYSCALL_BIT + 1000,
 }
 
@@ -52,7 +53,8 @@ when !ODIN_TEST {
 		@(default_calling_convention = "sysv")
 		foreign _ {
 			syscall_mmap :: proc(regionsPtr: u64, regionCount: u64) -> (err: u64, addr: u64) ---
-			syscall_prot_domain_create :: proc(authorityPtr, regionsPtr, count: u64) -> (err: u64, handle: int) ---
+			syscall_prot_domain_create :: proc(authorityPtr, regionsPtr, count, tablePhys, tableSize: u64) -> (err: u64, handle: int) ---
+			syscall_prot_domain_supply :: proc(handle: int, kind, phys, size: u64) -> (err: u64) ---
 			syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op: u64) -> (err: u64) ---
 			syscall_prot_domain_destroy :: proc(handle: int) -> (err: u64) ---
 			syscall_grant_spawn :: proc(handle: int, cpu: u64, saveArea: u64, weight: u64, entry: u64) -> (err: u64) ---
@@ -131,6 +133,7 @@ when !ODIN_TEST {
 		syscall_prot_domain_create_userspace :: proc "contextless" (
 			authorityPtr: rawptr,
 			regions: []MemRegion,
+			table: []byte,
 		) -> (
 			handle: int,
 			err: shared.Error,
@@ -139,8 +142,27 @@ when !ODIN_TEST {
 				u64(uintptr(authorityPtr)),
 				u64(uintptr(raw_data(regions))),
 				u64(len(regions)),
+				u64(uintptr(raw_data(table))),
+				u64(len(table)),
 			)
 			return rawHandle, shared.Error(rawErr)
+		}
+
+		syscall_prot_domain_supply_userspace :: proc "contextless" (
+			handle: int,
+			kind: SupplyKind,
+			supplied: []byte,
+		) -> (
+			err: shared.Error,
+		) {
+			return shared.Error(
+				syscall_prot_domain_supply(
+					handle,
+					u64(kind),
+					u64(uintptr(raw_data(supplied))),
+					u64(len(supplied)),
+				),
+			)
 		}
 
 		syscall_prot_domain_edit_userspace :: proc "contextless" (

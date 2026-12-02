@@ -11,7 +11,13 @@
 .endm
 
 SYSCALL_STUB  syscall_mmap,  0
-SYSCALL_STUB  syscall_prot_domain_create, 1
+.global syscall_prot_domain_create
+syscall_prot_domain_create:
+    # System V arg4 is rcx; syscall arg4 is r10.
+    mov %rcx, %r10
+    movabs $(ILLU_SYSCALL_BIT + 1), %rax
+    syscall
+    ret
 
 .global syscall_prot_domain_edit
 syscall_prot_domain_edit:
@@ -73,6 +79,14 @@ syscall_ring_reap:
 SYSCALL_STUB  syscall_ring_destroy, 12
 
 SYSCALL_STUB  syscall_ring_wait, 13
+
+.global syscall_prot_domain_supply
+syscall_prot_domain_supply:
+    # System V arg4 is rcx; syscall arg4 is r10.
+    mov %rcx, %r10
+    movabs $(ILLU_SYSCALL_BIT + 14), %rax
+    syscall
+    ret
 
 .global cpu_current_index
 cpu_current_index:

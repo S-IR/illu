@@ -89,9 +89,12 @@ pe_run :: proc(
 
 
 	createErr: shared.Error
+	// TODO: mmap one region for the child's resource table and pass it
+	table: []byte
 	handle, createErr = syscalls.syscall_prot_domain_create_userspace(
 		authorityPtr,
 		bc.image.regions[:],
+		table,
 	)
 	if createErr != .None do return -1, .DomainCreateFailed
 	defer if err != .None do syscalls.syscall_prot_domain_destroy_userspace(handle)

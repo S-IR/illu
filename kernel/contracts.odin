@@ -36,15 +36,15 @@ syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (err: 
 	domains_write_lock(caller, target)
 	defer domains_write_unlock(caller, target)
 
-	ownerIdx, owned := resource_find_containing(caller.resources[:], phys)
+	ownerIdx, owned := resource_find_containing(domain_resources(caller), phys)
 	if !owned do return .NotOwned
-	owner := caller.resources[ownerIdx]
+	owner := domain_resources(caller)[ownerIdx]
 	if upperBound > owner.phys + owner.size do return .NotOwned
 	if resource_contracted(owner) do return .NotOwned
 	if len(wRules) > 0 && .Write not_in owner.flags do return .NoPermission
 
-	if resource_overlaps(target.resources[:], phys, size) do return .InvalidRegion
-	if reserve_soa(&target.resources, len(target.resources) + 1) != nil do return .OutOfMemory
+	if resource_overlaps(domain_resources(target), phys, size) do return .InvalidRegion
+	if resource_table_room(target) == 0 do return .TableFull
 
 
 	contracted := owner
@@ -57,8 +57,8 @@ syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (err: 
 		r = rRules,
 		w = wRules,
 	}
-	_, inserted := resource_insert(&target.resources, contracted)
-	assert(inserted)
+	_, insertErr := resource_insert(target, contracted)
+	assert(insertErr == .None)
 
 	memory_underlay_increment(owner.underlay)
 	return .None
@@ -82,9 +82,9 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 	{
 		domain_read_lock(caller)
 
-		idx, found := resource_find_containing(caller.resources[:], dst)
+		idx, found := resource_find_containing(domain_resources(caller), dst)
 		if !found do return .NotOwned
-		res := caller.resources[idx]
+		res := domain_resources(caller)[idx]
 		end, overflow := intrinsics.overflow_add(dst, bufLen)
 		if overflow || end > res.phys + res.size do return .OutOfBounds
 

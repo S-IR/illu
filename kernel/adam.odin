@@ -30,6 +30,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 
 	pd, dErr := protdomain_new(writablePtrByAdam)
 	print.kensure(dErr == nil, "adam_init: ProtectionDomain alloc failed")
+	// TODO: kernel supplies adam's resource table from pmm (size = 2 x boot row count, page rounded): underlay, init header, pd.tablePhys + pd.tableUnderlay, adam row {R, Present, User, NX, logical == phys}
 	pcies := pmm.phys_to_slice(pciesPhys)
 
 	for seg in adamImg.segments {
@@ -110,8 +111,8 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 				{.Volatile},
 				.DeviceMMIO,
 			)
-			_, inserted := resource_insert(&pd.resources, resource)
-			print.kensure(inserted, "adam_init: failed to track PCI BAR resource")
+			_, insertErr := resource_insert(pd, resource)
+			print.kensure(insertErr == .None, "adam_init: failed to track PCI BAR resource")
 			pmm.map_kernel_mmio(&kernelState.pmm, barStart, barEnd - barStart, pageSize)
 
 			detached: [dynamic]u64
@@ -157,7 +158,7 @@ adam_track_pages :: proc(
 	for page := start; page < end; page += shared.PAGE_SIZE {
 		pmm.map_page(&kernelState.pmm, pd.pml4, page, page, ._4KB, flags)
 		resource := resource_init(page, shared.PAGE_SIZE, ._4KB, flags, resourceFlags, backend)
-		_, inserted := resource_insert(&pd.resources, resource)
-		print.kensure(inserted, "adam_init: page tracked twice")
+		_, insertErr := resource_insert(pd, resource)
+		print.kensure(insertErr == .None, "adam_init: page tracked twice")
 	}
 }

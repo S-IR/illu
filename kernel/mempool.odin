@@ -1,19 +1,11 @@
 package kernel
+import "../lib/syscalls"
 import "base:intrinsics"
 import "pmm"
 import "print"
 
-MemorySlotBackend :: enum u32 {
-	AllocatedRAM,
-	ExternalPhysical,
-	DeviceMMIO,
-}
-
-MemoryUnderlay :: struct {
-	phys, size: u64,
-	refs:       u32,
-	backend:    MemorySlotBackend,
-}
+MemorySlotBackend :: syscalls.MemorySlotBackend
+MemoryUnderlay :: syscalls.MemoryUnderlay
 
 memory_underlay_create :: proc(phys, size: u64, backend: MemorySlotBackend) -> ^MemoryUnderlay {
 	obj, err := new(MemoryUnderlay)

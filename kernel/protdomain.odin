@@ -10,14 +10,15 @@ import "core:mem"
 import "pmm"
 import "print"
 ProtectionDomain :: struct {
-	pml4:         u64,
-	lock:         spinlock.RWLock,
-	resources:    #soa[dynamic]MemoryResource,
-	grantCpus:    bit_array.Bit_Array,
-	authorityPtr: ^byte,
-	weightFree:   u64,
-	tlbGen:       u64,
-	pcid:         u32,
+	pml4:          u64,
+	lock:          spinlock.RWLock,
+	tablePhys:     u64,
+	tableUnderlay: ^MemoryUnderlay,
+	grantCpus:     bit_array.Bit_Array,
+	authorityPtr:  ^byte,
+	weightFree:    u64,
+	tlbGen:        u64,
+	pcid:          u32,
 }
 
 ProtDomainPool :: struct {
@@ -25,8 +26,6 @@ ProtDomainPool :: struct {
 	prots:     [dynamic]^ProtectionDomain,
 	freeSlots: [dynamic]int,
 }
-
-MEMORY_RESOURCES_STARTING_CAP :: 16
 
 // Caller must hold kernelState.protDomainPool.rwLock before calling this procedure and
 // must keep it held while using the returned domain.
@@ -66,9 +65,6 @@ protdomain_new :: proc(authorityPtr: ^byte) -> (pd: ^ProtectionDomain, err: mem.
 	defer if err != nil do free(newPD)
 
 	newPD.authorityPtr = authorityPtr
-
-	newPD.resources = make(#soa[dynamic]MemoryResource, 0, MEMORY_RESOURCES_STARTING_CAP) or_return
-	defer if err != nil do delete_soa(newPD.resources)
 
 	newPD.pml4 = pmm.alloc_zeroed(&kernelState.pmm, shared.PAGE_SIZE)
 	if newPD.pml4 == 0 do return nil, .Out_Of_Memory
@@ -133,21 +129,17 @@ protdomain_free :: proc(pd: ^ProtectionDomain) {
 	ring_domain_orphan(pd)
 	pmm.pml4_destroy(&kernelState.pmm, pd.pml4)
 	if pd.pcid != 0 do pcid_free(pd.pcid)
-	for resource in pd.resources {
+	for resource in domain_resources(pd) {
 		memory_underlay_release(resource.underlay)
 		contract_rules_free(resource.contract)
 	}
-	delete_soa(pd.resources)
+	// TODO: release pd.tableUnderlay
 	bit_array.destroy(&pd.grantCpus)
 	free(pd)
 }
 
 domain_guards :: proc "contextless" (d: ^ProtectionDomain) -> [3][]byte {
-	return {
-		mem.ptr_to_bytes(d),
-		mem.slice_to_bytes(d.grantCpus.bits[:]),
-		resources_backing_bytes(&d.resources),
-	}
+	return {mem.ptr_to_bytes(d), mem.slice_to_bytes(d.grantCpus.bits[:]), resource_table_bytes(d)}
 }
 
 @(deferred_out = domain_read_unlock)
@@ -311,7 +303,7 @@ kernel_switch_cr3 :: proc "contextless" () {
 }
 syscall_prot_domain_create :: proc(
 	authorityPtr: ^byte,
-	regionsPtr, count: u64,
+	regionsPtr, count, tablePhys, tableSize: u64,
 ) -> (
 	handle: int,
 	err: shared.Error,
@@ -340,6 +332,8 @@ syscall_prot_domain_create :: proc(
 		domains_write_lock(callerDomain, pd)
 		defer domains_write_unlock(callerDomain, pd)
 
+		// TODO: resource_supply_NO_LOCK(callerDomain, tablePhys, tableSize), capacity >= len(regions) else .TableFull, init header, set pd.tablePhys + pd.tableUnderlay
+
 		for r, i in regions {
 			if !mem_region_valid(r) do return 0, .InvalidRegion
 			if .Present in r.flags {
@@ -351,24 +345,23 @@ syscall_prot_domain_create :: proc(
 					if resource_ranges_overlap(r.logical, r.size, other.logical, other.size) do return 0, .InvalidRegion
 				}
 			}
-			ownerIdx, owned := resource_find_containing(callerDomain.resources[:], r.phys)
+			ownerIdx, owned := resource_find_containing(domain_resources(callerDomain), r.phys)
 			if !owned do return 0, .NotOwned
-			owner := callerDomain.resources[ownerIdx]
+			owner := domain_resources(callerDomain)[ownerIdx]
 			if resource_contracted(owner) do return 0, .NotOwned
 			if r.phys + r.size > owner.phys + owner.size do return 0, .NotOwned
 			if !region_flags_grantable(r.flags, owner.flags) do return 0, .NotOwned
 		}
-		if reserve_soa(&pd.resources, len(regions)) != nil do return 0, .OutOfMemory
 
 		detached: [dynamic]u64
 		defer detached_tables_free(&detached)
 		for r in regions {
-			ownerIdx, owned := resource_find_containing(callerDomain.resources[:], r.phys)
+			ownerIdx, owned := resource_find_containing(domain_resources(callerDomain), r.phys)
 			assert(owned)
-			owner := callerDomain.resources[ownerIdx]
+			owner := domain_resources(callerDomain)[ownerIdx]
 			granted := resource_granted(owner, r)
-			_, inserted := resource_insert(&pd.resources, granted)
-			assert(inserted)
+			_, insertErr := resource_insert(pd, granted)
+			assert(insertErr == .None)
 			memory_underlay_increment(owner.underlay)
 			if .Present in granted.flags {
 				resource_map(pd.pml4, granted, &detached)
@@ -446,32 +439,32 @@ syscall_prot_domain_edit :: proc(
 			if .Present in r.flags {
 				if !region_mappable(target.pml4, r) do return .InvalidRegion
 			}
-			ownerIdx, found := resource_find_containing(callerDomain.resources[:], r.phys)
+			ownerIdx, found := resource_find_containing(domain_resources(callerDomain), r.phys)
 			if !found do return .NotOwned
-			owner := callerDomain.resources[ownerIdx]
+			owner := domain_resources(callerDomain)[ownerIdx]
 			if resource_contracted(owner) do return .NotOwned
 
 			if r.phys + r.size > owner.phys + owner.size do return .NotOwned
 			if !region_flags_grantable(r.flags, owner.flags) do return .NotOwned
-			if resource_overlaps(target.resources[:], r.phys, r.size) do return .InvalidRegion
+			if resource_overlaps(domain_resources(target), r.phys, r.size) do return .InvalidRegion
 		case .Delete:
-			_, found := resource_find_exact(target.resources[:], r.phys)
+			_, found := resource_find_exact(domain_resources(target), r.phys)
 			if !found do return .NotFound
 		}
 	}
-	if op == .Add && reserve_soa(&target.resources, len(target.resources) + len(regions)) != nil {
-		return .OutOfMemory
+	if op == .Add {
+		if resource_table_room(target) < u64(len(regions)) do return .TableFull
 	}
 
 	for r in regions {
 		switch op {
 		case .Add:
-			ownerIdx, found := resource_find_containing(callerDomain.resources[:], r.phys)
+			ownerIdx, found := resource_find_containing(domain_resources(callerDomain), r.phys)
 			assert(found)
-			owner := callerDomain.resources[ownerIdx]
+			owner := domain_resources(callerDomain)[ownerIdx]
 			granted := resource_granted(owner, r)
-			_, inserted := resource_insert(&target.resources, granted)
-			assert(inserted)
+			_, insertErr := resource_insert(target, granted)
+			assert(insertErr == .None)
 			memory_underlay_increment(owner.underlay)
 			if .Present in granted.flags {
 				resource_map(target.pml4, granted, &detached)
@@ -479,7 +472,7 @@ syscall_prot_domain_edit :: proc(
 			}
 
 		case .Delete:
-			removed, found := resource_remove(&target.resources, r.phys)
+			removed, found := resource_remove(target, r.phys)
 			assert(found)
 			contract_rules_free(removed.contract)
 			released[releasedCount] = removed.underlay
@@ -495,6 +488,10 @@ syscall_prot_domain_edit :: proc(
 	return .None
 }
 
+syscall_prot_domain_supply :: proc(handle: int, kindRaw, phys, size: u64) -> (err: shared.Error) {
+	// TODO: kind ResourceTable: resolve target (W on authority), domains_write_lock(caller, target), new capacity >= count, resource_supply_NO_LOCK, copy columns, swap tablePhys + tableUnderlay, release old underlay
+	return
+}
 
 syscall_prot_domain_destroy :: proc(handle: int) -> (err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
