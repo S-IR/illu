@@ -24,8 +24,7 @@ SchedulerEnterReason :: enum u64 {
 
 
 Syscall :: enum u64 {
-	MMap = ILLU_SYSCALL_BIT,
-	ProtDomainCreate,
+	ProtDomainCreate = ILLU_SYSCALL_BIT + 1,
 	ProtDomainEdit,
 	ProtDomainDestroy,
 	GrantSpawn,
@@ -38,13 +37,33 @@ Syscall :: enum u64 {
 	RingReap,
 	RingDestroy,
 	RingWait,
-	ProtDomainSupply,
+	GrantQueueGrow,
 	DebugPrint = ILLU_SYSCALL_BIT + 1000,
 }
 
 MemRegionOp :: enum u8 {
-	Add,
+	Share,
 	Delete,
+	Claim,
+	LinkTable,
+}
+
+TABLE_LEVEL_MAX :: 2
+
+table_covers :: proc "contextless" (level: int) -> u64 {
+	assert_contextless(level >= 0 && level <= TABLE_LEVEL_MAX)
+	return u64(1) << (21 + 9 * u64(level))
+}
+
+missing_table_encode :: proc "contextless" (addr: u64, level: int) -> u64 {
+	assert_contextless(addr % table_covers(level) == 0)
+	return addr | u64(level)
+}
+
+missing_table_decode :: proc "contextless" (info: u64) -> (addr: u64, level: int) {
+	level = int(info & 3)
+	assert_contextless(level <= TABLE_LEVEL_MAX)
+	return info &~ 3, level
 }
 KERNEL_BUILD :: #config(KERNEL_BUILD, false)
 
@@ -52,22 +71,21 @@ when !ODIN_TEST {
 	when !KERNEL_BUILD {
 		@(default_calling_convention = "sysv")
 		foreign _ {
-			syscall_mmap :: proc(regionsPtr: u64, regionCount: u64) -> (err: u64, addr: u64) ---
-			syscall_prot_domain_create :: proc(authorityPtr, regionsPtr, count, tablePhys, tableSize: u64) -> (err: u64, handle: int) ---
-			syscall_prot_domain_supply :: proc(handle: int, kind, phys, size: u64) -> (err: u64) ---
-			syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op: u64) -> (err: u64) ---
+			syscall_prot_domain_create :: proc(authority, memPtr, memSize: u64) -> (err: u64, handle: int) ---
+			syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op: u64) -> (err: u64, info: u64) ---
 			syscall_prot_domain_destroy :: proc(handle: int) -> (err: u64) ---
-			syscall_grant_spawn :: proc(handle: int, cpu: u64, saveArea: u64, weight: u64, entry: u64) -> (err: u64) ---
+			syscall_grant_spawn :: proc(handle: int, cpu: u64, saveArea: u64, weight: u64, entry: u64) -> (err: u64, growBytes: u64) ---
+			syscall_grant_queue_grow :: proc(cpu: u64, memPtr: u64, memSize: u64) -> (err: u64) ---
 			syscall_grant_edit :: proc(handle: int, cpu: u64, weight: u64) -> (err: u64) ---
 			syscall_wait_on :: proc(addr, oldValue, deadline: u64) -> (err: u64) ---
 			cpu_current_index :: proc() -> u32 ---
 			user_resume :: proc() ---
-			syscall_contract_create :: proc(handle, phys, size, descPtr: u64) -> (err: u64) ---
+			syscall_contract_create :: proc(handle, phys, size, descPtr: u64) -> (err: u64, info: u64) ---
 			syscall_contract_memory_access :: proc(dst, buf, len, dir: u64) -> (err: u64) ---
 			syscall_ring_create :: proc(descPtr: u64) -> (err: u64, handle: int) ---
 			syscall_ring_submit :: proc(handle: int, entriesPtr, n, tokensOutPtr: u64) -> (err: u64, accepted: u64) ---
 			syscall_ring_reap :: proc(handle: int, tokensPtr, n, outPtr: u64) -> (err: u64, finished: u64) ---
-			syscall_ring_destroy :: proc(handle: int) -> (err: u64) ---
+			syscall_ring_destroy :: proc(handle: int) -> (err: u64, memBytes: u64) ---
 			syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: u64) ---
 		}
 
@@ -78,9 +96,22 @@ when !ODIN_TEST {
 			weight: u64,
 			entry: u64,
 		) -> shared.Error {
-			return shared.Error(
-				syscall_grant_spawn(handle, u64(cpu), u64(uintptr(saveArea)), weight, entry),
-			)
+			for {
+				rawErr, growBytes := syscall_grant_spawn(handle, u64(cpu), u64(uintptr(saveArea)), weight, entry)
+				if shared.Error(rawErr) != .GrantQueueFull do return shared.Error(rawErr)
+				grant_queue_grow_userspace(cpu, growBytes) or_return
+			}
+		}
+
+		grant_queue_grow_userspace :: proc "contextless" (cpu: u32, bytes: u64) -> shared.Error {
+			assert_contextless(bytes > 0 && bytes % shared.PAGE_SIZE == 0)
+			mem := kernel_pages_alloc_userspace(bytes / shared.PAGE_SIZE) or_return
+			err := shared.Error(syscall_grant_queue_grow(u64(cpu), mem, bytes))
+			if err == .None do return .None
+			freeErr := mem_free_userspace(mem, bytes)
+			assert_contextless(freeErr == .None)
+			if err == .InvalidSize do return .None
+			return err
 		}
 
 		syscall_grant_edit_userspace :: proc "contextless" (
@@ -113,73 +144,51 @@ when !ODIN_TEST {
 			syscall_debug_print(raw_data(label), u64(len(label)), value)
 		}
 
-		syscall_mmap_userspace :: proc "contextless" (
-			regions: []MMapRegion,
-		) -> (
-			addr: rawptr,
-			err: shared.Error,
-		) {
-			if regions == nil || len(regions) == 0 do return nil, .InvalidSize
-
-			rawErr, rawAddr := syscall_mmap(u64(uintptr(raw_data(regions))), u64(len(regions)))
-			return rawptr(uintptr(rawAddr)), shared.Error(rawErr)
-		}
-
-		mem_free_userspace :: proc "contextless" (phys: u64) -> shared.Error {
-			regions := [1]MemRegion{{phys = phys}}
-			return syscall_prot_domain_edit_userspace(max(int), regions[:], .Delete)
-		}
-
 		syscall_prot_domain_create_userspace :: proc "contextless" (
-			authorityPtr: rawptr,
-			regions: []MemRegion,
-			table: []byte,
+			authority: u64,
 		) -> (
 			handle: int,
 			err: shared.Error,
 		) {
-			rawErr, rawHandle := syscall_prot_domain_create(
-				u64(uintptr(authorityPtr)),
-				u64(uintptr(raw_data(regions))),
-				u64(len(regions)),
-				u64(uintptr(raw_data(table))),
-				u64(len(table)),
-			)
+			info := (^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR))
+			bytes := info.domainPages * shared.PAGE_SIZE
+			mem := kernel_pages_alloc_userspace(info.domainPages) or_return
+			rawErr, rawHandle := syscall_prot_domain_create(authority, mem, bytes)
+			if shared.Error(rawErr) != .None {
+				freeErr := mem_free_userspace(mem, bytes)
+				assert_contextless(freeErr == .None)
+			}
 			return rawHandle, shared.Error(rawErr)
 		}
 
-		syscall_prot_domain_supply_userspace :: proc "contextless" (
+		prot_domain_edit_once_userspace :: proc "contextless" (
 			handle: int,
-			kind: SupplyKind,
-			supplied: []byte,
+			regions: []MemRegion,
+			op: MemRegionOp,
 		) -> (
+			info: u64,
 			err: shared.Error,
 		) {
-			return shared.Error(
-				syscall_prot_domain_supply(
-					handle,
-					u64(kind),
-					u64(uintptr(raw_data(supplied))),
-					u64(len(supplied)),
-				),
+			rawErr, rawInfo := syscall_prot_domain_edit(
+				handle,
+				u64(uintptr(raw_data(regions))),
+				u64(len(regions)),
+				u64(op),
 			)
+			return rawInfo, shared.Error(rawErr)
 		}
 
 		syscall_prot_domain_edit_userspace :: proc "contextless" (
 			handle: int,
 			regions: []MemRegion,
 			op: MemRegionOp,
-		) -> (
-			err: shared.Error,
-		) {
-			return shared.Error(
-				syscall_prot_domain_edit(
-					handle,
-					u64(uintptr(raw_data(regions))),
-					u64(len(regions)),
-					u64(op),
-				),
-			)
+		) -> shared.Error {
+			for {
+				info, err := prot_domain_edit_once_userspace(handle, regions, op)
+				if err != .NoTable do return err
+				addr, level := missing_table_decode(info)
+				table_link_userspace(handle, addr, level) or_return
+			}
 		}
 
 		syscall_prot_domain_destroy_userspace :: proc "contextless" (
@@ -187,7 +196,12 @@ when !ODIN_TEST {
 		) -> (
 			err: shared.Error,
 		) {
-			return shared.Error(syscall_prot_domain_destroy(handle))
+			destroyErr := shared.Error(syscall_prot_domain_destroy(handle))
+			if destroyErr != .None do return destroyErr
+			info := (^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR))
+			viewErr := mem_free_userspace(u64(handle), info.domainPages * shared.PAGE_SIZE)
+			assert_contextless(viewErr == .None)
+			return .None
 		}
 
 	}
@@ -200,7 +214,7 @@ when !ODIN_TEST {
 	}
 }
 
-descriptor_offset :: proc(regions: []MMapRegion, index: int) -> u64 {
+descriptor_offset :: proc "contextless" (regions: []MMapRegion, index: int) -> u64 {
 	offset: u64 = 0
 	for r, i in regions[:index + 1] {
 		pageBytes := lmem.page_bytes(r.pageSize)

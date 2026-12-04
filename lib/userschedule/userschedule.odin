@@ -51,6 +51,8 @@ save_area_init :: proc "contextless" (area: ^UserSaveArea, rip, rsp: u64) {
 
 SCHED_WEIGHT_TOTAL :: u64(1_000_000)
 
+SHARED_REGION_BASE :: u64(0x7F80_0000_0000)
+REFS_ADDR :: SHARED_REGION_BASE
 CPU_INFO_ADDR :: u64(0x7FF0_0000_0000)
 
 MAX_IDLE_STATES :: 7
@@ -66,6 +68,9 @@ CpuInfo :: struct #align (64) {
 
 CpuInfoPage :: struct {
 	tscTicksPerMs: u64,
+	refsCount:     u64,
+	fakeStart:     u64,
+	domainPages:   u64,
 	cpuCount:      u32,
 	cpus:          [0]CpuInfo,
 }

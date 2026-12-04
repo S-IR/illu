@@ -4,7 +4,6 @@
 
 - Never invent limits or design and present them as fact. Facts: cite file:line or spec. Proposals: label them, the user decides.
 - Context = files in the working tree only. Read git history only when the user asks.
-- Don't flip-flop. Pick one recommendation and keep it unless the user changes it. Don't cave to pushback without reasoning; don't change answer to the same question.
 - Never recommend least-work-now options that cost perf or break design long term. Never offer "accept the hole / fix later" options: no bugs left in.
 - Default: step-by-step pseudocode, user writes code. Write files only when explicitly asked. No comments in code.
 - Keep answers SHORT (user begs, does not read long msgs). No jargon without explaining. Explain with concrete trace tables.
@@ -16,101 +15,146 @@
 - _NO_LOCK fns take no locks at all; the syscall takes every lock up front. Never nest domain read locks (writer bit between = deadlock).
 - To debug: get data first (prints), then hunt the bug.
 - Build: `odin run . -debug` (also rebuilds firstpe.exe). Tests: `odin test kernel/pmm -debug`, `odin test kernel -debug -define:KERNEL_BUILD=true`.
+- Words: "grant" = CPU time slices ONLY. Memory: share / give / delete.
+- Refactor split (user 2026-12-03): Claude does the tedious no-new-logic work (remove code, move things, create types, tidy). Stops at fn bodies with new logic: explains step by step where + what, user writes them.
 
-## Kernel facts
+## Toolchain
+
+- Odin dev-2026-12:4c5b00e43 (master, built 2026-12-03). `.debug_gdb_scripts` COFF bug fixed upstream (PR #8705, commit 7481548960). `odin run . -debug` builds.
+
+## Kernel facts (current code = f3f5a79; resource-table parts go away, see design below)
 
 - Mutable kernel state = `kernelState: KernelState` (kernel/kernel-state.odin): pmm, heap, protDomainPool, pcidAllocator, tlbGenCounter, ringPool, cpus. Boot-only globals (cpuid flags, idt, gdts, kernelPML4, directMapBase, entryRegionNext) stay loose.
 - pmm is pure: every proc takes `p: ^PMM`. lib/alloc holds no globals: `Heap{freeList, lock, pmm}` via `heap_allocator(&heap)`. Owners: kernelState.heap, adam `adamHeap`, ntdll_immitator `processHeap`.
 - All syscall errors = shared.Error (SYSCALL range 0x400). DebugPrint prints label + value.
 - Locks take `guards: [][]u8`, same g for lock and unlock. @(deferred_out) helpers: domain_read/write_lock, domain_guards (kernel/protdomain.odin), ring_pool_read/write_lock, ring_lock (kernel/ring.odin, guards [4] incl. pins).
-- MemoryResource: #soa (bench lib/soabench). Rules in `contract: ^ContractRules{r, w}`.
-- Unmapped resources: no .Present = never mapped, any size, logical == phys, .Write = W. Kernel adds .User only to .Present.
-- kernel/protdomain-resources.odin: user_copy_in/out(_NO_LOCK); user_mapped_range_accessible_NO_LOCK (needs .Present); user_range_accessible_NO_LOCK (any owned, rejects contracted); user_range_covered_NO_LOCK; resource_range_pin_NO_LOCK(domain, phys, size, pins) -> (used, ok) takes underlay refs.
-- HasPermR/W = user_range_accessible_NO_LOCK (any owned mem; contracted rejected, else DMA bypasses that contract).
-- ContractMemoryAccess with no contract = plain kernel copy (R = resource exists, W = .Write).
+- Unmapped resources today: no .Present = never mapped, logical == phys, .Write = W. Kernel adds .User only to .Present.
+- Perm checks today (kernel/protdomain-resources.odin): user_copy_in/out(_NO_LOCK), user_mapped_range_accessible_NO_LOCK (needs .Present), user_range_accessible_NO_LOCK (any owned, rejects contracted), user_range_covered_NO_LOCK, resource_range_pin_NO_LOCK. HasPermR/W = user_range_accessible_NO_LOCK (contracted rejected, else DMA bypasses that contract).
+- ContractMemoryAccess with no contract = plain kernel copy (R = held, W = .Write).
 - syscall_wait_on(addr, oldValue, deadline) kernel/grant.odin:487: futex-like, needs R on 8-aligned u64. No mwait (KVM) -> sleep_target polls.
 - grant.saveArea / sleeper.saveArea hold PHYS addr typed as ^UserSaveArea: always phys_to_ptr before deref. Proposed (undecided): type to u64/distinct phys.
-- Shootdown (protdomain.odin:215) = full cr3 reload + IPI to cpus running the domain. Needed only when removing perms from MAPPED pages; unmapped resources / adding perms need none.
+- Shootdown (protdomain.odin:215) = full cr3 reload + IPI to cpus running the domain. Needed only when removing perms from MAPPED pages; unmapped / adding perms need none.
 - Contracts: kernel/contracts.odin. Design in contracts.md.
+- CPU info: CPU_INFO_ADDR lib/userschedule/userschedule.odin:54, mapped by cpu_info_map kernel/cpu.odin:203.
+
+## PAGE TABLES ARE THE PERMISSIONS (decided 2026-12-02/03, NOW)
+
+Why: same fact stored 3x today (resource rows, page tables, MemoryUnderlay). CPU needs only page tables. Most refactor complexity (supply, seqlock, TableFull, sorted insert/remove, SoA ABI, S2/S7) = keeping copies in sync.
+
+Decided (user):
+1. Domain's page table IS its perm record. "D holds X with W" = D's table has an entry at X with W. ProtectionDomain stays as thin wrapper (pml4, lock, grantCpus, authorityPtr, pcid, tlbGen).
+2. Held but unmapped (authority, disk window, contracted SQ mem) = NON-PRESENT entry. CPU ignores bits 1-63 when P=0: held marker, W, etc. there. Must support held entries at large levels (adam holds all fake space). Encoding: open.
+3. pmm: `refs[page]: u32` replaces bitmap AND MemoryUnderlay + kernel/mempool.odin. free <=> refs == 0. Buddy stays (merge check uses refs). Kernel-owned pages (image, refs array, trampoline, table pages) refs = 1. +1 per PTE pointing at page, +1 per pin, +1 per CpuGrant save area (replaces saveAreaUnderlay). 0 -> buddy. Fake memory (authority, disk, MMIO) has no refs. 1GB share = 262144 increments: accepted, measure later.
+4. refs array READ-ONLY visible to all programs, next to CPU info. Fixed size at boot, never grows. Open: per-domain large-page mapping vs one shared subtree.
+5. CPU info + refs region cannot be shared or deleted by programs.
+6. RAM pin visibility = read refs: adam re-gives X only when refs[X] == 1.
+7. Kernel deals in pages only.
+8. Finer granularity = fake pages + offset math in contracts (existing ops Imm/Add/Sub/Shl/Shr/And/HasPermR/HasPermW, lib/syscalls/contracts.odin). E.g. disk: addr = diskBase + ((lba >> 3) << 12); HasPermW(addr).
+9. Contracts stay (nvme can send any LBA). Contracted entry = non-present, its 51 address bits hold the ContractRules phys (non-present = identity, so address bits are free). Rules stay on kernel heap; no index table. Pin = refs[page]++.
+10. Ring authority + domain authority: bytes -> pages in fake space. Ring cap = count of authority pages held.
+11. Boot computes highest real address (memory map + PCI BARs, rounded up). Fake space = [that, 2^47). Start published in boot info; adam gets all fake space and divides it. Real above 2^47 = can't be held (hw assumption).
+12. Table pages from kernel buddy. No userland pool. ensure_table (kernel/pmm/paging.odin) returns OOM error, no panic.
+13. RAM alloc = mmap only (buddy picks). No userland placement. Revisit only if a device needs placement.
+14. Disk alloc != RAM interface. Disk free space = fs knowledge (adam / fs lib); kernel only checks perms on fake pages.
+15. MUST-FIX at disk step: no "nobody else holds these blocks" check for disk (fake pages have no refs). A deletes file shared with B -> blocks reused by C -> B reads C. Per-block refs too big. os-design.md pool + Transfer has same hole.
+16. DMA / contract checks need identity (logical == phys). No translate op.
+17. Delete covers whole entries only (no splitting) -> never needs memory, never fails; else .InvalidRegion.
+18. Share batches all-or-nothing: validate pass counts missing table pages and takes them all from buddy into a local list (fail = nothing changed); apply pass only uses that list.
+19. Delete frees emptied table pages: after delete scan the table's 512 entries, all 0 -> free it, clear parent entry. Repeat upward.
+20. Logical mappings (opt-in, own risk; SASOS default) = self-share with dst != src. Rule A: non-present entries only at their own address (share dst == src). Rule B: perm walker counts a present entry only if its phys == its address. Syscalls take identity addresses; logical users translate in userland wrappers.
+21. CPU time grants (kernel/grant.odin) stay. Only change: saveAreaUnderlay -> refs.
+22. RAM quotas: parked (no clean model yet).
+23. Proof: invariants I1 only touch held memory, I2 syscall never gives more than caller held, I3 freed memory touched by nobody, I4 used memory always owned, I5 no lock held after syscall. refs == PTEs + pins + save areas + kernel-owned = helper. Proof PARKED. Habits now: indexes not pointers in new kernel structs, zero unused slots, no new kernel heap allocs, all mutable state reachable from kernelState, limits as named constants tests can shrink.
+
+Unconfirmed (Claude's proposal, ask user):
+- Share API (ProtDomainEdit): Share {src (addr in caller's table), dst (addr in target), size, pageSize, flags}, Delete {dst, size}. Memory named by address, not phys. resourceFlags (Volatile, InterruptSource) -> PTE software bits. Occupied dst slot = error (no overlap checks).
+
+Open (design with user, one at a time):
+- PTE software bit encoding, present + non-present (held, W, contract ptr, Volatile, InterruptSource, large held entries, leaf marker at non-leaf levels).
+- Disk pin visibility (fake pages have no refs). Old plan: pin records in 5th ring_create range.
+- Disk free space + must-fix reuse hole (15).
+- Later: cpu.grants / cpu.sleepers are growing kernel heap arrays; requeue OOM panics (grant_switch_out, grant_wake_locked).
+
+Goes away: lib/syscalls/resource-table.odin, resource table code in kernel/protdomain-resources.odin (SoA view, insert/remove, seqlock, supply, TableFull), prot_domain_supply (nr 14) + 5-arg prot_domain_create, MemoryUnderlay + kernel/mempool.odin, pmm bitmap, region_mappable/resource_map/overlap checks, proof rules S2/S7, detached tables list on heap.
+
+Proposed order (user to confirm):
+0. Odin build (DONE 2026-12-03).
+1. Starting point (DONE 2026-12-03): working tree restored to f3f5a79 (all but claude-memory.md), staged, not committed. Builds. Warning: protdomain-resources.odin:74 deprecated `.(runtime.Type_Info_Struct)` (dies with the resource table, step 7).
+2. pmm: refs replace bitmap (buddy stays). Mechanical part DONE 2026-12-03 (PMM.refs []u32, REFS_NOT_RAM :: max(u32) for non-RAM inside totalPages, kset/kclear/bitmap_* gone, tests renamed). User TODOs (grep TODO kernel/pmm/pmm.odin): refs_fill, refs_all, is_used bodies + mem_init good-RAM -> 1 loop. Builds; boot/tests broken until done.
+3. refs replace MemoryUnderlay (mmap, share, delete, pins, ring slot free, save area, domain destroy). Step 2 DONE (tests + boot ok 2026-12-03). Step 3 mechanical DONE 2026-12-03: mempool.odin gone, PhysRange{phys,size} (memory-resource.odin), Ring.ranges [4]PhysRange, pins []PhysRange (1 Pin op = 1 slot), CpuGrant.saveAreaUnderlay gone (grant_save_area_release), adam_track_pages take: bool (pci device list = take, rest consume alloc's 1), buddy_free_range extracted from pfree. Decided: alloc's 1 = first holder's; take = lock-free atomic +1 (caller already holds a ref); release under pmm lock (refs 0 + on free list together, else forged FreeBlock header in user data); release leaves last ref at 1 and buddy_free_range sets 0. mmap releases alignment gaps. refs_take/refs_release DONE (Claude wrote on request, shared refs_page_span). .Pin case + mmap gaps DONE (user). Boot + ring nvme test ok 2026-12-03. Step 3 DONE. Type_Info_Struct warning fixed (^ variant).
+4. refs read-only next to CPU info. Decided A 2026-12-04: PML4 slot 255 = kernel-built shared region (CPU info + refs), .User read-only NX, built once in kernelPML4, every domain copies PML4[255]. 4KB pages, no 2MB alignment (user: keep small). Fake space ends at SHARED_REGION_BASE 0x7F80_0000_0000 (amends 11).
+   - Mechanical DONE 2026-12-04 (builds): userschedule SHARED_REGION_BASE / REFS_ADDR (= base) / CPU_INFO_ADDR; pmm.SHARED_PML4_INDEX = 255; pml4_share_kernel_half copies slot 255 always; pml4_destroy skips 255; USER_ADDR_END = SHARED_REGION_BASE (all user range checks reject slot 255, cpu-info overlap check gone); cpu_info_map -> shared_region_map() on kernelPML4, called once at end of cpus_init.
+   - refs mapping loop in shared_region_map + CpuInfoPage.refsCount (filled in cpus_init) DONE (user). Boot + ring nvme test ok 2026-12-04. Step 4 DONE. Not yet proven: no program reads REFS_ADDR yet.
+5. RESUME HERE (2026-12-04): page-table-permissions refactor CODE DONE (see FINAL DESIGN below), builds, NOT BOOTED. Next: user boots .zed/debug.sh, fix what breaks, then disk line (step 10). Ring/memory runtime tests (adam/ringtest*.odin, firstpe/ringtest.odin) + kernel_model_test DELETED 2026-12-04 (user: rewrite tests from scratch later). PCID_SLOTS=8 (user: does not care). kernel package has 0 tests. Staged protdomain-resources.odin may have lost user's staged version (Claude overwrote index from f3f5a79).
+   OLD: PTE encoding + one walker "does D hold R with W" (present + non-present, all levels, rule B).
+   - DECIDED 2026-12-04 (user ok P1-P7): P1 held marker = U bit (2) at all levels; present also needs phys == addr (rule B); non-present = always leaf of its level. P2 non-present reuses hw positions W(1) PWT/PCD(3,4) NX(63); map = set P + addr = identity. P3 contracted = non-present, U=1, W=0, bits 12-62 = rulesPhys >> 3 (nonzero); 0 = plain held. P4 drop Volatile: not-RAM = idx >= len(refs) or REFS_NOT_RAM; user_copy refuses not-RAM. P5 drop InterruptSource (no reader). P6 ContractRules += base, size, entryCount; access checks pages of dst and dst+len-1 point at same rules. P7 contracted entries not shareable onward.
+   - Split rule needed (adam's 512GB entry). User: kernel does it. Proposed (unconfirmed): explicit Split {addr, level} op in edit batch, 1 table page, children copy parent flags, present parent -> shootdown, delete stays infallible.
+   - DECIDED 2026-12-04: zero kernel allocs after adam init. Page tables = (A) kernel builds them from pages the domain DONATES (per-domain stack, Donate/Reclaim ops, out of pages = .NeedPages). Rejected (B) userland-built registered tables (page type system, hooks: more complexity). Reverses decided 12. Kernel objects (domain, ring, contract, grant lists) same route: open.
+   - Accepted (user 2026-12-04): RAM handed out by userland, buddy + mmap leave kernel. free = refs==0 (visible at REFS_ADDR). Claim {addr, pages}: CAS refs 0->1 per page (any fail -> undo, .Taken), budget held+pages <= limit (.OverBudget), kernel zeroes, writes held entry (tables from donated stack, .NeedPages). Release = Delete (refs 0 = free). Budget per domain {limit, held}; child limit carved from parent at create, returned at destroy; adam limit = all RAM. lib scans refs from per-cpu cursor, claims big chunks, buddy code moves to lib. Per-2MB free counts only if measured slow.
+   - WORK MODE (user 2026-12-04): "do the whole refactor", Claude writes ALL code (not piece by piece), clean + simple + standards. Sub-page ranges are GONE (fine grain = contract math, decided 8).
+   - FINAL DESIGN (user answers 2026-12-04, overrides A/pile/Fund above):
+     * Kernel NEVER allocates after adam init. No kernel heap (lib/alloc out of kernel). Boot = page bump allocator. gKernelCtx allocator = panic after boot.
+     * NO MAX ANYTHING (user 2026-12-04, angry: never accepted pools). No fixed pools. Domain/ring live in taken memory; handle = ptr to it. Valid iff caller's leaf at ptr is present + KernelObject bit (PTE bit 9, only Take sets it; userland can never write such a page) + magic (DOMAIN_MAGIC/RING_MAGIC). Handle must be page-aligned on a view with ObjectHead (PTE bit 10, Take sets it on the object's first page only; else rule imm / grant entry values in other object pages could forge magic). NO GLOBAL OBJECT LOCK (user 2026-12-04): resolve pins head page (refs_take under caller read lock; pin = invisible view), lock object, recheck magic; kill = object lock + magic 0 (idempotent). DELETE WINDOW = DELETE OBJECT (user 2026-12-04): object pages refs = 1 kernel + views; releasing a head view with old refs 2 = last view -> domain: magic 0 + LOCAL dead list (pd.nextDead, passed down), freed iteratively (dead_domains_free) after locks; object_view_release kills while still holding its ref (CAS loop) so the page cannot be freed/reused mid-check; ring: torn down, or zombie list (kernelState.zombieRings) if I/O in flight, reaped in grant_loop. Zero happens at Claim, not free. Take leaves caller a present RO KernelObject view = the handle; Share may pass views onward RO (bit kept). Lib frees the view after destroy (ring destroy returns memBytes). Rings in list (ringsHead) + zombie list, both under small kernelState.ringsLock (create/teardown/orphan/reap only). Lock order: domain -> ringsLock -> ring -> cpu. RUN QUEUE = per-cpu ARRAY (user: no linked lists): sleepers packed at front, ready sorted by virtualTime at back (binary search + memmove). Boot: 1 page per cpu. Full -> grant_spawn returns .GrantQueueFull + growBytes (2x); lib claims pages, syscall GrantQueueGrow (14) GIVES them (kernel_give: caller entry cleared, refs 1 moves to kernel, no view), kernel copies + releases old. Lib retries spawn. cpu.grantTotal counts current+queued, must fit. PCID per-cpu recycled: 8 slots LRU, domain.id unique (PCID_SLOTS is a cache, not a domain limit).
+     * Buddy + mmap deleted. RAM: free = refs==0. Claim op (CAS 0->1, kernel zeroes). No budget (left out for now).
+     * ONE mechanism "Take": program claims pages like any alloc (4KB, non-present, W, refs==1), hands to kernel: caller entry -> present read-only NX (caller keeps RO view), kernel refs++, kernel zeroes. Used for: domain create mem (domain struct page + pml4 + kernel image tables, count published in CpuInfoPage), page tables (LinkTable), ring bookkeeping mem, contract rules mem. Object dies -> kernel refs--; provider deletes its RO entry to free.
+     * Program PLACES tables: edit op LinkTable {phys=page, logical=addr, size=2MB(PT)/1GB(PD)/512GB(PDPT)}. Share/Claim/Contract never allocate: missing table -> .NoTable, r1 = addr | table level. Lib loops: claim page, LinkTable, retry. No UnlinkTable, no Split, no prune (tables freed at domain destroy).
+     * Edit ops: Share (old Add), Delete, Claim, LinkTable. Delete = whole entries, released phys runs <= 64 per call.
+     * Ring authority = pages (authoritySize in pages, cap = pages held W). Domain authority = 1 page held W. Adam gets [fakeStart, USER_ADDR_END) non-present W; fakeStart = roundup(max(4GB, mem map end, BAR ends), 1GB), published in CpuInfoPage. Adam bump-allocates fake pages.
+     * CODE DONE 2026-12-04 (builds: odin run . -debug, odin test kernel/pmm, odin test kernel). NOT booted yet. Files: kernel/memory.odin (walker checks, take, edit ops, destroy walk), kernel/pmm/entries.odin (encoding, leaf_find, slot_find), protdomain/contracts/ring/grant/adam/cpu rewritten, memory-resource + protdomain-resources + pml4_helpers deleted. lib/syscalls/memory.odin (mem_alloc/free, table_link), lib/alloc userland-only (page free needs oldSize > 0), adam fake_pages_alloc (gs.nextFakeAddr).
+     * Known open: kernel package has no tests left (pcid_race_test deleted with the pcid allocator). (b) FIXED: wait_on/ring_wait pin the 8-byte wait addr (refs_take) until wake/kill. (c) firstpe auth access now expects .NotRam (fake page).
+     OLD STEPS (superseded by FINAL DESIGN):
+     6. Every perm check -> walker: user_copy_in/out, user_range_accessible, user_mapped_range_accessible, user_range_covered, contract HasPerm, ring authority, protdomain_resolve_target, grant_spawn save area, wait_on.
+7. Share/delete by entries, new MemRegion API. Delete resource table.
+8. Authority bytes -> fake pages. Boot fake space start, adam gets all.
+9. ensure_table returns error.
+10. Disk line: pin visibility + reuse hole, disk window, PRP lists, nvme lib on rings, sharing.
+
+DROPPED 2026-12-02: "kernel objects in caller-supplied memory" / resource table refactor (supply, seqlock, SoA table ABI, TableFull). Code half-done at HEAD 63b6b64.
 
 ## Ring (kernel/ring.odin, lib/syscalls/ring.odin)
 
 Purpose: ONE ring SHARED by mutually untrusted programs; kernel mediation makes it safe. Adam makes queue pairs + rings.
 - create: depths 2..65536, sq.entrySize <= 64, fields fit, doorbells %4, authoritySize 1..depth-1, cq.phys/entrySize %8, ranges disjoint, pinsPerEntry any (depth*ppe overflow checked). Caller W on authority + 4 ranges. cqPhase starts 1.
-- Lock order: ringPool -> caller domain -> ring. Handle = pool index; resolve checks W on authority. Cap = COUNT of authority bytes caller covers with W.
-- Slots: token = index into slots{owner, state, status, pinCount} + free-token stack. pins []^MemoryUnderlay: slot t owns [t*ppe, (t+1)*ppe).
+- Lock order: ringPool -> caller domain -> ring. Handle = pool index; resolve checks W on authority. Cap = COUNT of authority bytes caller covers with W (-> pages, decided 10).
+- Slots: token = index into slots{owner, state, status, pinCount} + free-token stack. pins []^MemoryUnderlay (-> page refs): slot t owns [t*ppe, (t+1)*ppe).
 - submit: per entry copy in, contract, stamp token, write SQ; one fence + doorbell.
 - reap(handle, tokens, out): drain, per token RingReapEntry{status, done}.
 - ring_wait(handle, deadline) nr 13: drain; own Done slot or waitAddr 0 -> .None; else unlock all, sleep like wait_on. Clients get only authority, no CQ access. Passed debug 2026-11-01 (sleep path not proven hit).
 - destroy: pool WRITE lock, drain, inFlight > 0 -> .Busy.
 - ring_domain_orphan(pd): frees Done, owner = nil on InFlight.
 
+## Pins (done 2026-11-02, untested on qemu; underlay -> refs in new design)
+
+- Pin pins the MEMORY, not the domain's permission. Contract op .Pin a=phys b=size: HasPerm check, then one ref per covered page into the token's pins. No room -> deny. contract_run_NO_LOCK defer releases pins[:used] on deny. ContractMemoryAccess passes nil (Pin always denies).
+- ring_slot_free_NO_LOCK releases the slot's pins. No owner/domain lock needed.
+- ring destroy: inFlight > 0 -> .Busy; Done slots freed by destroy itself.
+- nvme contract (lib/nvme/contract.odin): built with emit + jumps_land_here, named regs, deny = falling off the end. Read/write paths: HasPerm, Pin, Accept.
+- Cost: revoke not instant for in-flight IO. RAM: adam waits for refs[X] == 1 before re-giving (decided 6). Disk: open.
+
 ## nvme on rings (done)
 
 - Adam: nvme_rings_create (adam/nvme-rings.odin): ring per cpu, authority back to back (ring i at i*(depth-1)), unmapped {.Write}. NvmeRings.v[i] = cpu i (zeroed if queues exhausted). nvme_rings_grant(rings, child, slots) gives W on authority only. drivers.odin failure path cleans up. contract in lib/nvme/contract.odin (lo/hi + 1 block + no PRP2 today), ring_desc(..., pinsPerEntry) (adam passes 1).
 - Throwaway tests (user decides later): adam/ringtest.odin, adam/ringtest-nvme.odin + firstpe/ringtest.odin. firstpe builds only in debug.
 
-## Plan (user 2026-11-01)
+## Disk window
 
-Order: pins (done) -> pin visibility -> disk window -> PRP lists (option 2) -> step 2 (lib/nvme + diskhelpers through rings; public queue_io/wait via rings, raw SQ path adam-only, adam's own IO via ring too). Rough guess 6-9 sessions. Then goal: os with net, gpu, keyboard, mouse, disk, screen. Proof PARKED (proof-design.md).
-- User's disk finish line (2026-11-02): pin visibility -> nvme lib on rings -> per-program disk perms (disk window) -> simple sharing/parallelism between processes (e.g. shared path map) -> disk done for a while. PRP lists fit between disk window and nvme lib.
-- Morale: user burned out (no pixel yet). Quick win available: GOP framebuffer already in boot info (uefi/uefi-main.odin:187), framebuffer = plain mem perms.
+- Contract embeds nothing: drop lo/hi, HasPerm on disk fake page (decided 8 math; adam gives). Allow everything nvme allows (any nlb, PRP1 offset, PRP2, lists). No ad-hoc limits.
 
-### Pins (done 2026-11-02, untested on qemu)
-
-- Pin = MemoryUnderlay ref (pins the MEMORY, not the domain's permission). Old design (pinCount on resources, Delete .Busy, zombie list) dropped: it dragged domain lifetime into IO.
-- Contract op .Pin a=phys b=size: user_range_accessible_NO_LOCK, then resource_range_pin_NO_LOCK (kernel/protdomain-resources.odin) takes one underlay ref per covered resource into the token's pins. No room -> deny. contract_run_NO_LOCK defer releases pins[:used] on deny. ContractMemoryAccess passes nil (Pin always denies).
-- ring.mutable.pins: []^MemoryUnderlay, token t owns [t*ppe, (t+1)*ppe). slot.pinCount = used. Submit peeks token before contract, pops after accept.
-- ring_slot_free_NO_LOCK releases the slot's underlays. No owner/domain lock needed, so orphan + domain death need nothing special.
-- ring destroy: inFlight > 0 -> .Busy; Done slots freed (released) by destroy itself.
-- nvme contract (lib/nvme/contract.odin): built with emit + jumps_land_here, named regs, deny = falling off the end. Read/write paths: HasPerm, Pin, Accept.
-- Cost: revoke is not instant for in-flight IO (device still writes X after adam removes A's W). Adam must see X unpinned before regranting X (RAM or disk blocks). Safe without it: delete X + alloc fresh (pmm gets X back only after pins drop).
-
-### Kernel objects in caller-supplied memory (decided 2026-11-19, NOW)
-
-- Rule (user): want a kernel object -> you provide its memory (seL4 "untyped/retype" style). Visibility of kernel state = R perm on that memory. No global shared growing structs (user hates them).
-- After supply nobody holds W; supplier keeps R; kernel writes via direct map (resource = contiguous phys).
-- Costs accepted: layout = ABI (readers via syscall lib + version header), flat index-linked structures only, seqlock for readers, every add can fail "full" -> owner supplies more, backing memory tied to object (underlay ref), kernel pointers/secrets never in visible columns.
-- Order (user): FIRST domain resource table refactor. Ring pins LATER: 5th ring_create range for pin records {phys, size}, creator R, underlay ptr private. range_in_io syscall DROPPED (readers scan records).
-- Scope (user): all 3: resource table, ProtectionDomain struct, page tables. Design together, code in steps with build+boot between: 1 resource table, 2 domain struct, 3 page tables.
-- Adam = the one exception: kernel supplies adam's memory from pmm at boot.
-- Full table (option a): grant/add fails .TableFull; B's creator (the supplier) supplies more. Grantor does not pay.
-- Supply more (option a, move): op supply(B, biggerRange) copies rows into the bigger range, old range back to supplier. Table stays one flat sorted array (binary search kept). Domain struct holds the table's current address; readers re-read it.
-- Reader consistency (option a, seqlock): header seq, kernel bumps odd before edit / even after (writers already serialized by domain write lock); reader reads seq, copies, rereads, retries if odd or changed. Table stays sorted with shifting inserts.
-- Private columns (option c): whole table range R to supplier, kernel ptrs included. OK because no KASLR (direct map fixed 0xFFFF_8000_0000_0000, ptr = phys + const) and phys already shows sharing. User rule: no needless pointers or heap allocs in kernel structs going forward; keep only ptrs/allocs actually needed.
-- API (decided): prot_domain_create(authorityPtr, regionsPtr, count, tablePhys, tableSize); new syscall prot_domain_supply(handle, kind, phys, size), kind enum {ResourceTable, later PageTablePool}, needs W on target authority.
-- Table layout: header {version u32, capacity u32, count u64, seq u64} (lib/syscalls/resource-table.odin), then SoA columns in MemoryResource field order. MemoryResource, MemoryResourceFlag(s), MemoryUnderlay, MemorySlotBackend live in lib/syscalls/resource-table.odin, ContractRules in lib/syscalls/contracts.odin (typed ptrs exposed per Q6 c); kernel keeps aliases. MemoryResource #packed, big->small, 50 bytes. Column start = size_of(header) + capacity * offset_of(MemoryResource, field). Kernel builds #soa view (len = count) from those.
-- Runtime capacity kept (user 2026-11-19). AoS rejected: lib/soabench run 2026-11-19, SoA binary search ~2x faster (16 rows 49 vs 27 ns, 1024 rows 135 vs 54 ns). Fixed #soa[N] cast rejected (no growth). domain_resources = one transmute of a typed column view into #soa[]MemoryResource, the only unsafe spot.
-- Scaffolding done 2026-11-19 (Claude, user asked): types, signatures, syscall plumbing (ProtDomainSupply nr 14, create takes 5 args, asm stubs move rcx->r10), TableFull error, lib/syscalls/resource-table.odin, all `.resources` sites -> domain_resources(d). Logic left as `// TODO` (grep TODO): build passes, boot will NOT work until TODOs done. Work them together with user, ONE AT A TIME (explain one, stop, wait for 'next'). Order: 1 layout fns (DONE) -> 2 domain_resources/resource_table_bytes (DONE, Claude wrote on request: typed SoaView + generic set_column(&view.field, start, capacity, offset_of) + one transmute) -> 3 insert/remove (DONE) -> 4 capacity checks (DONE 2026-12-02) -> 5 supply -> 6 create -> 7 adam boot -> 8 supply syscall -> 9 pe-load. Build passes 2026-11-19; boot still broken until 7.
-- Session 2026-12-02 (resume here):
-  - Done: resource_insert, resource_remove (user wrote; named-return shadow fixed via `idx: int` then `idx, found = ...`), resource_table_room(domain) -> u64 = capacity - count, capacity checks in validation pass (edit .Add: room < len(regions); mmap: room < len(regions), pmm freed by existing defer; contract: room == 0) all -> .TableFull. Done TODOs removed. Stale meltdown comment deleted (phys_to_ptr = phys + directMapBase, kernel half; users cannot map >= 1<<47).
-  - Verified: `odin check kernel -define:KERNEL_BUILD=true -target:freestanding_amd64_sysv -no-entry-point -vet-shadowing` passes.
-  - NEW BLOCKER: Odin now dev-2026-12:709b1cf51 (LLVM fixed), but `odin run . -debug` fails building uefi (win64 COFF target): LLVM Error `.pushsection ".debug_gdb_scripts", "MS", %progbits, 1` unknown flag + .popsection error, then odin core dump. New Odin emits gdb-scripts section that COFF rejects with -debug. Not user code. Options for user: older Odin tag, or report upstream / check for flag to disable.
-  - NEXT: step 5 resource_supply_NO_LOCK (protdomain-resources.odin, TODO): find exact row in caller for phys; row must equal one whole underlay (underlay range == row range), underlay refs == 1, .Write, not contracted; drop .Write (remap + shootdown if .Present); increment underlay; return it. Then 6 create (protdomain.odin:335 + release tableUnderlay at :136), 7 adam boot (adam.odin:33), 8 supply syscall (protdomain.odin:~492), 9 pe-load (lib/pe/pe-load.odin:92).
-  - Proposed cleanup (user not decided): file is 337 loc; add odinfmt.json character_width ~140 (multi-line signatures ~60 loc), merge user_mapped_range_accessible_NO_LOCK + user_range_accessible_NO_LOCK into one walker with Access :: enum {Mapped, Owned}, move USER_ADDR_END/page_size_usable/mem_region_valid to protdomain.odin, drop resource_overlaps comment.
-- User style lessons 2026-11-19: give the simplest readable typed code; no rawptr/u64 stand-ins, no casts at use sites, no reflection/runtime type_info, no invented abstractions (wide/narrow etc). Re-check past decisions (e.g. Q6 c: kernel types exposed in lib) before proposing workarounds.
-- Supply/lifetime (decided): supply requires S holds T alone (T = one whole underlay, refs == 1, S's row W, not contracted; pinned -> refused by refs). S's row drops .Write, keeps R (shootdown if mapped). Object holds its own underlay ref. Nobody holds W -> nobody can grant W -> T = kernel memory userland paid for and reads. Object destroyed / table moved: object drops ref, S's R row stays (stale) until S deletes it; W never given back, no ptr to S. S dies first: object's ref keeps T alive.
-
-### Pin visibility (decided 2026-11-19, superseded by section above for storage)
-
-- Root mistake found: "visible without syscalls" forced a global user-visible growing table (shared PML4 entry, kernel write alias, wait_on change). Regrant after revoke is rare and revoke is already a syscall, so a syscall costs nothing. Dropped: shared region, CpuInfo move, alias, wait_on change, record allocator.
-- Ring pin entry stores exact pinned range clipped to its resource {phys, size} + underlay (underlay range is whole allocation: false "busy", disk window = always busy).
-- Syscall `range_in_io(phys, size) -> (bool, err)`: caller must hold the range (user_range_accessible). Per ring: lock, scan InFlight slots' pins for overlap, unlock. One ring at a time is enough: after revoke no new pin on X can start.
-- Caller waits by re-asking in its own loop.
-
-### Disk window
-
-- Contract embeds nothing: drop lo/hi, HasPerm on diskAddr = DISK_BASE | diskId<<44 | lba<<bs (adam grants). Allow everything nvme allows (any nlb, PRP1 offset, PRP2, lists). No ad-hoc limits.
-
-### PRP lists (option 2, decided)
+## PRP lists (option 2, decided)
 
 - Problem: PRP list in caller-writable mem = TOCTOU (rewrite after check -> DMA anywhere). No kernel buffers (user).
 - Option 2: list region (userland mem, caller has no plain W), lists written via ContractMemoryAccess whose rules HasPerm each entry. Same mediation as SQ. No fixed region size. Rules must allow chains.
-- Open: how a program gets region (convert own mem / adam grants), trusted rules for region (program-written rules could Accept all), ring contract proving PRP2 in caller's region (new op?), CONTRACT_ACCESS_MAX 64 raise vs batch, block region writes to in-flight lists (else new entries unpinned).
+- Open: how a program gets region, trusted rules for region (program-written rules could Accept all), ring contract proving PRP2 in caller's region, CONTRACT_ACCESS_MAX 64 raise vs batch, block region writes to in-flight lists.
+
+## Plan / morale
+
+- Goal after disk: os with net, gpu, keyboard, mouse, disk, screen. Proof PARKED (proof-design.md).
+- Morale: user burned out (no pixel yet). Quick win: GOP framebuffer already in boot info (uefi/uefi-main.odin:187), framebuffer = plain mem perms.
+- User style lessons 2026-11-19: simplest readable typed code; no rawptr/u64 stand-ins, no casts at use sites, no reflection/runtime type_info, no invented abstractions. Re-check past decisions before proposing workarounds.
 
 ## Future: networking
 
-- rx devices (ethernet/wifi rx, xhci event ring) need ring completion rules: Load from packet buffer, key = PORT_BASE+proto<<16+port, Deliver(key). Not built until networking.
+- rx devices need ring completion rules: Load from packet buffer, key = PORT_BASE+proto<<16+port, Deliver(key). Not built until networking.
 - rx zero copy = page flip with UNMAPPED pool (no shootdown).
 - tx header src-port check has same TOCTOU as PRP lists -> mediated region.
 

@@ -1,21 +1,21 @@
 package pmm
-import ah "../../asm_helpers"
 import "../../lib/elf"
 import "../../lib/lmem"
 import "../../lib/shared"
-import "../../lib/spinlock"
 import "../../uefi"
 import "../print"
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 PMM :: struct #all_or_none {
-	bitmap:             []u64,
-	totalPages:         u64,
-	lock:               spinlock.Spinlock,
-	freeLists:          [PMM_BUDDY_MAX_ORDER]FreeBlock,
-	earlyAllocNextPage: u64,
+	refs:         []u32,
+	totalPages:   u64,
+	physEnd:      u64,
+	bootNextPage: u64,
+	bootDone:     bool,
 }
 TRAMPOLINE_PHYS :: u64(0x8000)
+REFS_NOT_RAM :: max(u32)
 
 men_init :: proc(
 	p: ^PMM,
@@ -35,11 +35,13 @@ men_init :: proc(
 	entryCount := memoryMapSize / memoryMapDescSize
 
 	totalPages: u64 = 0
+	physEnd: u64 = 0
 	haveConventional := false
 	trampolineUsable := false
 	for i in 0 ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
 		end := desc.PhysicalStart + desc.NumberOfPages * shared.PAGE_SIZE
+		physEnd = max(physEnd, end)
 		if desc.Type == .ConventionalMemory do haveConventional = true
 		if TRAMPOLINE_PHYS >= desc.PhysicalStart && TRAMPOLINE_PHYS < end {
 			#partial switch desc.Type {
@@ -57,196 +59,190 @@ men_init :: proc(
 	print.kensure(haveConventional && totalPages != 0, "no conventional memory found")
 	print.kensure(trampolineUsable, "pmm: trampoline page is not free ram")
 
-	bitmapAddr: u64 = 0
-	bitmapDesc: ^uefi.EFI_MEMORY_DESCRIPTOR
-	bitmapWords := (totalPages + 63) / 64
-	bitmapPagesNeeded := pages_needed(bitmapWords * size_of(u64))
+	refsAddr: u64 = 0
+	refsDesc: ^uefi.EFI_MEMORY_DESCRIPTOR
+	refsPagesNeeded := pages_needed(totalPages * size_of(u32))
 
 	for i in u64(0) ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
 		if desc.Type != .ConventionalMemory do continue
 		TOP_OF_MEM_USED_BY_LEGACY_SYSTEMS :: u64(0x100000)
 		if desc.PhysicalStart < TOP_OF_MEM_USED_BY_LEGACY_SYSTEMS do continue
-		if desc.NumberOfPages >= bitmapPagesNeeded {
+		if desc.NumberOfPages >= refsPagesNeeded {
 
-			bitmapAddr = desc.PhysicalStart
-			bitmapDesc = desc
+			refsAddr = desc.PhysicalStart
+			refsDesc = desc
 			break
 		}
 	}
-	print.kensure(bitmapDesc != nil, "no region large enough for pmm bitmap")
-	assert(bitmapAddr % shared.PAGE_SIZE == 0, "pmm bitmap not page-aligned")
+	print.kensure(refsDesc != nil, "no region large enough for pmm refs")
+	assert(refsAddr % shared.PAGE_SIZE == 0, "pmm refs not page-aligned")
 
-	p.bitmap = mem.slice_ptr(cast(^u64)uintptr(bitmapAddr), int(bitmapWords))
+	p.refs = mem.slice_ptr(cast(^u32)uintptr(refsAddr), int(totalPages))
 	p.totalPages = totalPages
-	slice.fill(p.bitmap, max(u64))
+	p.physEnd = physEnd
+	slice.fill(p.refs, REFS_NOT_RAM)
 
-	bitmapPageStart := bitmapAddr / shared.PAGE_SIZE
-	bitmap_fill(
-		p,
-		bitmapPageStart + bitmapPagesNeeded,
-		bitmapPageStart + bitmapDesc.NumberOfPages,
-		false,
-	)
+	for i in u64(0) ..< entryCount {
+		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
+		if !is_good_ram(desc.Type) do continue
+		pageStart := desc.PhysicalStart / shared.PAGE_SIZE
+		refs_fill(p, pageStart, pageStart + desc.NumberOfPages, 1)
+	}
+
+	refsPageStart := refsAddr / shared.PAGE_SIZE
+	refs_fill(p, refsPageStart + refsPagesNeeded, refsPageStart + refsDesc.NumberOfPages, 0)
 	for i in u64(0) ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
 
 		isConventional := desc.Type == .ConventionalMemory
 		isReclaimable := desc.Type == .LoaderCode || desc.Type == .LoaderData
 		if !isConventional && !isReclaimable do continue
-		if isConventional && desc.PhysicalStart == bitmapAddr do continue
+		if isConventional && desc.PhysicalStart == refsAddr do continue
 
 		pageStart := desc.PhysicalStart / shared.PAGE_SIZE
-		bitmap_fill(p, max(pageStart, 1), pageStart + desc.NumberOfPages, false)
+		refs_fill(p, max(pageStart, 1), pageStart + desc.NumberOfPages, 0)
 	}
 
 
 	for img in ([]elf.ElfImage{kernelImg, adamImg}) {
-		bitmap_fill(p, img.base / shared.PAGE_SIZE, pages_needed(img.end), true)
+		refs_fill(p, img.base / shared.PAGE_SIZE, pages_needed(img.end), 1)
 	}
-	kset(p, TRAMPOLINE_PHYS / shared.PAGE_SIZE)
+	refs_fill(p, TRAMPOLINE_PHYS / shared.PAGE_SIZE, TRAMPOLINE_PHYS / shared.PAGE_SIZE + 1, 1)
 
 	mmapBase := u64(uintptr(rawptr(memoryMap)))
 	mmapStart := mmapBase / shared.PAGE_SIZE
 	mmapEnd := pages_needed(mmapBase + memoryMapSize)
-	bitmap_fill(p, mmapStart, mmapEnd, true)
+	refs_fill(p, mmapStart, mmapEnd, 1)
 
 	for r in reserved {
 		base := u64(uintptr(raw_data(r)))
-		bitmap_fill(p, base / shared.PAGE_SIZE, pages_needed(base + u64(len(r))), true)
+		refs_fill(p, base / shared.PAGE_SIZE, pages_needed(base + u64(len(r))), 1)
 	}
 
-	buddyMetaStart := u64(uintptr(&p.freeLists[0])) / shared.PAGE_SIZE
-	buddyMetaEnd := pages_needed(u64(uintptr(&p.freeLists[0])) + size_of(p.freeLists))
-	bitmap_fill(p, buddyMetaStart, buddyMetaEnd, true)
-	paging_init(p, kernelImg, memoryMap, memoryMapSize, memoryMapDescSize, globalKernel, has1GBPages)
-	buddy_init(p)
-
-
-	buddy_release_range(p, mmapStart, mmapEnd)
+	paging_init(
+		p,
+		kernelImg,
+		memoryMap,
+		memoryMapSize,
+		memoryMapDescSize,
+		globalKernel,
+		has1GBPages,
+	)
+	refs_fill(p, mmapStart, mmapEnd, 0)
 
 	print.serial_writeln("pmm: loaded")
 
 }
 
-kset :: #force_inline proc "contextless" (p: ^PMM, i: u64) {
-	print.kassert(i < p.totalPages, "pmm set: page beyond bitmap")
-	p.bitmap[i / 64] |= u64(1) << (i % 64)
-}
-kclear :: #force_inline proc "contextless" (p: ^PMM, i: u64) {
-	print.kassert(i < p.totalPages, "pmm clear: page beyond bitmap")
-	p.bitmap[i / 64] &= ~(u64(1) << (i % 64))
-}
-bitmap_fill :: proc "contextless" (p: ^PMM, start, end: u64, used: bool) {
-	print.kassert(start <= end && end <= p.totalPages, "pmm fill: range beyond bitmap")
-	for i := start; i < end; {
-		bit := i % 64
-		count := min(64 - bit, end - i)
-		mask := (max(u64) >> (64 - count)) << bit
-		if used {
-			p.bitmap[i / 64] |= mask
-		} else {
-			p.bitmap[i / 64] &= ~mask
-		}
-		i += count
+refs_take :: proc "contextless" (p: ^PMM, phys, size: u64) {
+	first, end := refs_page_span(p, phys, size)
+	for page in first ..< end {
+		if intrinsics.atomic_load(&p.refs[page]) == REFS_NOT_RAM do continue
+		old := intrinsics.atomic_add(&p.refs[page], 1)
+		print.kassert(old >= 1 && old < REFS_NOT_RAM - 1, "refs_take: page not held or saturated")
 	}
 }
 
-bitmap_all_used :: proc "contextless" (p: ^PMM, start, end: u64) -> bool {
-	print.kassert(start <= end && end <= p.totalPages, "pmm check: range beyond bitmap")
-	for i := start; i < end; {
-		bit := i % 64
-		count := min(64 - bit, end - i)
-		mask := (max(u64) >> (64 - count)) << bit
-		if p.bitmap[i / 64] & mask != mask do return false
-		i += count
+refs_release :: proc "contextless" (p: ^PMM, phys, size: u64) {
+	first, end := refs_page_span(p, phys, size)
+	for page in first ..< end {
+		if intrinsics.atomic_load(&p.refs[page]) == REFS_NOT_RAM do continue
+		old := intrinsics.atomic_sub(&p.refs[page], 1)
+		print.kassert(old >= 1, "refs_release: page not held")
+	}
+}
+
+refs_release_page :: proc "contextless" (p: ^PMM, phys: u64) -> (old: u32) {
+	page := phys / shared.PAGE_SIZE
+	print.kassert(phys % shared.PAGE_SIZE == 0 && page < p.totalPages)
+	old = intrinsics.atomic_sub(&p.refs[page], 1)
+	print.kassert(old >= 1 && old != REFS_NOT_RAM, "refs_release_page: page not held")
+	return old
+}
+
+refs_page_swap :: proc "contextless" (p: ^PMM, phys: u64, old, new: u32) -> (swapped: bool) {
+	page := phys / shared.PAGE_SIZE
+	print.kassert(phys % shared.PAGE_SIZE == 0 && page < p.totalPages)
+	print.kassert(old >= 1 && old != REFS_NOT_RAM && new == old - 1)
+	_, swapped = intrinsics.atomic_compare_exchange_strong(&p.refs[page], old, new)
+	return swapped
+}
+
+refs_claim :: proc "contextless" (p: ^PMM, phys, size: u64) -> (claimed: bool) {
+	print.kassert(range_is_ram(p, phys, size), "refs_claim: range is not ram")
+	first, end := refs_page_span(p, phys, size)
+	for page in first ..< end {
+		if _, ok := intrinsics.atomic_compare_exchange_strong(&p.refs[page], 0, 1); ok do continue
+		for taken in first ..< page do intrinsics.atomic_store(&p.refs[taken], 0)
+		return false
 	}
 	return true
 }
 
-is_used :: #force_inline proc "contextless" (p: ^PMM, i: u64) -> bool {
-	print.kassert(i < p.totalPages, "pmm test: page beyond bitmap")
-	return p.bitmap[i / 64] >> (i % 64) & 1 != 0
+refs_load :: proc "contextless" (p: ^PMM, phys: u64) -> u32 {
+	page := phys / shared.PAGE_SIZE
+	if page >= p.totalPages do return REFS_NOT_RAM
+	return intrinsics.atomic_load(&p.refs[page])
 }
 
-page_to_rawptr :: #force_inline proc "contextless" (page: u64) -> rawptr {
-	return phys_to_ptr(page * shared.PAGE_SIZE)
+range_is_ram :: proc "contextless" (p: ^PMM, phys, size: u64) -> bool {
+	if size == 0 do return false
+	last, overflow := intrinsics.overflow_add(phys, size - 1)
+	if overflow || last / shared.PAGE_SIZE >= p.totalPages do return false
+	for page in phys / shared.PAGE_SIZE ..= last / shared.PAGE_SIZE {
+		if intrinsics.atomic_load(&p.refs[page]) == REFS_NOT_RAM do return false
+	}
+	return true
 }
+
+@(private)
+refs_page_span :: proc "contextless" (p: ^PMM, phys, size: u64) -> (first, end: u64) {
+	print.kassert(size > 0, "refs: empty range")
+	last, overflow := intrinsics.overflow_add(phys, size)
+	print.kassert(!overflow, "refs: range overflows")
+	return min(phys / shared.PAGE_SIZE, p.totalPages), min(pages_needed(last), p.totalPages)
+}
+
+refs_fill :: proc "contextless" (p: ^PMM, start, end: u64, value: u32) {
+	assert_contextless(start <= end && end <= p.totalPages)
+	for &r in p.refs[start:end] do r = value
+}
+
+boot_alloc :: proc(p: ^PMM, bytes: u64, limitPhys := max(u64)) -> u64 {
+	print.kensure(!p.bootDone, "boot_alloc: kernel allocates only while booting")
+	print.kassert(bytes > 0, "boot_alloc: zero-size allocation")
+	pages := pages_needed(bytes)
+	limitPage := min(limitPhys / shared.PAGE_SIZE, p.totalPages)
+	start := p.bootNextPage
+	for start + pages <= limitPage {
+		busy, isBusy := last_used(p.refs[start:start + pages])
+		if isBusy {
+			start += u64(busy) + 1
+			continue
+		}
+		refs_fill(p, start, start + pages, 1)
+		p.bootNextPage = start + pages
+		mem.zero(phys_to_ptr(start * shared.PAGE_SIZE), int(pages * shared.PAGE_SIZE))
+		return start * shared.PAGE_SIZE
+	}
+	return 0
+}
+
+@(private)
+last_used :: proc "contextless" (refs: []u32) -> (idx: int, used: bool) {
+	#reverse for r, i in refs do if r != 0 do return i, true
+	return 0, false
+}
+
 pages_needed :: proc "contextless" (bytes: u64) -> u64 {
 	return (bytes + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE
 }
-addr_round_up_to_page :: proc(addr: u64) -> u64 {
+addr_round_up_to_page :: proc "contextless" (addr: u64) -> u64 {
 	return (addr + shared.PAGE_SIZE - 1) & ~u64(shared.PAGE_SIZE - 1)
 }
-addr_round_down_to_page :: proc(addr: u64) -> u64 {
+addr_round_down_to_page :: proc "contextless" (addr: u64) -> u64 {
 	return addr & ~u64(shared.PAGE_SIZE - 1)
-}
-order_for :: proc "contextless" (n: u64) -> (order: u8 = 0) {
-	size := u64(1)
-	for size < n {
-		size <<= 1
-		order += 1
-	}
-	return order
-}
-@(private)
-palloc :: proc "contextless" (p: ^PMM, sizeInBytes: u64) -> u64 {
-	print.kassert(sizeInBytes != 0, "palloc: zero-size allocation")
-	pmmGuards := [][]u8{mem.ptr_to_bytes(p), mem.slice_to_bytes(p.bitmap)}
-	spinlock.lock(&p.lock, pmmGuards)
-	defer spinlock.unlock(&p.lock, pmmGuards)
-
-	pages := pages_needed(sizeInBytes)
-	order := order_for(pages)
-	addr := buddy_alloc(p, order)
-	if addr == 0 do return 0
-	tail := addr / shared.PAGE_SIZE + pages
-	blockEnd := addr / shared.PAGE_SIZE + (u64(1) << order)
-	if tail < blockEnd do buddy_release_range(p, tail, blockEnd)
-	return addr
-}
-@(private)
-palloc_zeroed :: proc "contextless" (p: ^PMM, bytes: u64) -> u64 {
-	addr := palloc(p, bytes)
-	if addr == 0 do return 0
-	print.kassert(addr % shared.PAGE_SIZE == 0, "palloc_zeroed: unaligned allocation")
-	NON_TEMPORAL_ZERO_MIN :: 256 * mem.Kilobyte
-	if bytes >= NON_TEMPORAL_ZERO_MIN {
-		ah.zero_nontemporal(phys_to_ptr(addr), pages_needed(bytes) * shared.PAGE_SIZE)
-	} else {
-		mem.zero(phys_to_ptr(addr), int(bytes))
-	}
-	return addr
-}
-
-@(private)
-pfree :: proc "contextless" (p: ^PMM, addr: u64, bytes: u64) {
-	print.kassert(addr != 0, "pfree: null physical address")
-	print.kassert(addr % shared.PAGE_SIZE == 0, "pfree: unaligned physical address")
-	print.kassert(bytes != 0, "pfree: zero-size allocation")
-	pmmGuards := [][]u8{mem.ptr_to_bytes(p), mem.slice_to_bytes(p.bitmap)}
-	spinlock.lock(&p.lock, pmmGuards)
-	defer spinlock.unlock(&p.lock, pmmGuards)
-
-	end := addr / shared.PAGE_SIZE + pages_needed(bytes)
-	for page := addr / shared.PAGE_SIZE; page < end; {
-		order := largest_block_order(page, end)
-		buddy_free(p, page * shared.PAGE_SIZE, order)
-		page += u64(1) << order
-	}
-}
-
-alloc_pages :: proc "contextless" (p: ^PMM, bytes: u64) -> u64 {
-	return palloc(p, bytes)
-}
-
-free_pages :: proc "contextless" (p: ^PMM, addr, bytes: u64) {
-	pfree(p, addr, bytes)
-}
-
-alloc_zeroed :: proc "contextless" (p: ^PMM, bytes: u64) -> u64 {
-	print.kassert(bytes != 0, "alloc_zeroed: zero-size allocation")
-	return palloc_zeroed(p, bytes)
 }
 is_good_ram :: #force_inline proc "contextless" (t: uefi.EFI_MEMORY_TYPE) -> bool {
 	return(
@@ -271,7 +267,6 @@ map_kernel_mmio :: proc(p: ^PMM, phys, size: u64, pageSize: lmem.PageSize) {
 	print.kensure(size <= LIMIT && phys <= LIMIT - size)
 	pageBytes := lmem.page_bytes(pageSize)
 	for offset: u64 = 0; offset < size; offset += pageBytes {
-		print.kassert(slot_available(kernelPML4, KERNEL_DIRECT_MAP + phys + offset, pageSize))
 		map_page(
 			p,
 			kernelPML4,
@@ -279,6 +274,7 @@ map_kernel_mmio :: proc(p: ^PMM, phys, size: u64, pageSize: lmem.PageSize) {
 			KERNEL_DIRECT_MAP + phys + offset,
 			pageSize,
 			lmem.PageFlags{.Present, .Write, .NX, .PCD, .PWT} + kernelGlobalFlag,
+			nil,
 		)
 	}
 }

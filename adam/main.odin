@@ -1,5 +1,6 @@
 package adam
 import "../lib/alloc"
+import "gs"
 import "../lib/diskhelpers"
 import "../lib/fs"
 import "../lib/gpt"
@@ -46,6 +47,14 @@ adam_entry :: proc "c" (
 
 adamHeap: alloc.Heap
 
+fake_pages_alloc :: proc "contextless" (pages: u64) -> u64 {
+	assert_contextless(pages > 0)
+	bytes := pages * shared.PAGE_SIZE
+	addr := intrinsics.atomic_add(&gs.nextFakeAddr, bytes)
+	assert_contextless(addr != 0 && addr + bytes <= userschedule.SHARED_REGION_BASE)
+	return addr
+}
+
 adam_start :: proc "contextless" (pcies: []pci.Device) -> ! {
 	adamLog.records = adamLogRecords[:]
 	log.write(&adamLog, .Debug, .None, u64(uintptr(rawptr(adam_start))))
@@ -56,9 +65,8 @@ adam_start :: proc "contextless" (pcies: []pci.Device) -> ! {
 
 	context.temp_allocator = mem.dynamic_arena_allocator(&tempArena)
 	context.assertion_failure_proc = adam_assertion_failure_handler
-
-	ring_test()
-	memory_access_test()
+	cpuInfo := (^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR))
+	gs.nextFakeAddr = cpuInfo.fakeStart
 
 	for &device in pcies {
 		result, code := adam_dispatch_pci_device(&device)
@@ -72,7 +80,6 @@ adam_start :: proc "contextless" (pcies: []pci.Device) -> ! {
 		}
 	}
 
-	if len(disks.v) > 0 do ring_nvme_test(&disks.v[0])
 
 	ifsPathmap := make(ifs.Pathmap)
 

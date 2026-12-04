@@ -1,7 +1,6 @@
 package kernel
 
 import ah "../asm_helpers"
-import "../lib/alloc"
 import "../uefi"
 import "base:runtime"
 import "core:mem"
@@ -42,8 +41,8 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 		has1GBPages = cpuid_has_1gb_pages(),
 	)
 
-	kernelState.heap.pmm = &kernelState.pmm
-	context.allocator = alloc.heap_allocator(&kernelState.heap)
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
 	gKernelCtx = context
 
 	cpus_init(pmm.phys_to_slice(params.apicIds))

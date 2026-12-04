@@ -1,28 +1,26 @@
 package kernel
-import "../lib/alloc"
 import "../lib/shared"
+import "../lib/spinlock"
 import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "pmm"
 KernelState :: struct {
 	pmm:            pmm.PMM,
-	heap:           alloc.Heap,
-	protDomainPool: ProtDomainPool,
-	pcidAllocator:  PcidAllocator,
+	ringsLock:      spinlock.Spinlock,
+	ringsHead:      ^Ring,
+	zombieRings:    ^Ring,
 	tlbGenCounter:  u64,
-	ringPool:       RingPool,
 	cpus:           []CpuState,
+	fakeStart:      u64,
 }
 
-kernelState := KernelState {
-	pcidAllocator = {next = 2},
-}
+kernelState: KernelState
 when ODIN_TEST {
 	KernelSnapshot :: struct {
 		source: ^KernelState,
 		state:  KernelState, // the roots, plain byte copy
-		ram:    []byte, // all of test RAM: heap, page tables, free pages, user memory
+		ram:    []byte, // all of test RAM: page tables, free pages, user memory
 	}
 
 	kernel_ram :: proc(k: ^KernelState) -> []byte {

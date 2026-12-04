@@ -16,10 +16,6 @@ nvme_rings_destroy :: proc(dev: ^nvme.Device, rings: ^diskhelpers.NvmeRings) -> 
 		r = {}
 	}
 
-	if rings.authority != nil {
-		syscalls.mem_free_userspace(u64(uintptr(raw_data(rings.authority)))) or_return
-		rings.authority = nil
-	}
 	delete(rings.v)
 	rings^ = {}
 	return .None
@@ -39,13 +35,8 @@ nvme_rings_create :: proc(
 	n := len(cpus)
 	assert(n >= 1)
 
-	authoritySize := u64(dev.queueDepth) - 1
-	authorityBytes := u64(n) * authoritySize
-	authorityPages := (authorityBytes + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE
-	authorityPtr := syscalls.syscall_mmap_userspace(
-		{{pageSize = ._4KB, count = authorityPages, flags = {.Write}}},
-	) or_return
-	rings.authority = slice.from_ptr((^byte)(authorityPtr), int(authorityBytes))
+	authorityPages := u64(dev.queueDepth) - 1
+	rings.authority = fake_pages_alloc(u64(n) * authorityPages)
 
 	defer if err != .None {
 		dErr := nvme_rings_destroy(dev, &rings)
@@ -61,8 +52,8 @@ nvme_rings_create :: proc(
 		info, qErr := nvme.queue_pair_create(dev, NVME_MSIX_ROW)
 		if qErr == .NvmeIoQueuesExhausted && i > 0 do break
 		if qErr != .None do return rings, qErr
-		authority := u64(uintptr(&rings.authority[u64(i) * authoritySize]))
-		desc := nvme.ring_desc(info, authority, authoritySize, rules.rules[:rules.count], 1)
+		authority := ring_authority(rings, i, authorityPages)
+		desc := nvme.ring_desc(info, authority, authorityPages, rules.rules[:rules.count], 1)
 		handle, cErr := syscalls.syscall_ring_create_userspace(&desc)
 		if cErr != .None {
 			dErr := nvme.queue_pair_destroy(dev, info)
@@ -81,23 +72,35 @@ nvme_rings_grant :: proc(rings: diskhelpers.NvmeRings, child: int, slots: []u64)
 		if slot == 0 do continue
 		ring := rings.v[i]
 		assert(ring != {})
-		authoritySize := u64(ring.info.depth - 1)
-		assert(slot <= authoritySize)
-		if count == len(buf) {
-			syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Add) or_return
+		authorityPages := u64(ring.info.depth - 1)
+		assert(slot <= authorityPages)
+		if count + 2 > len(buf) {
+			syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Share) or_return
 			count = 0
 		}
-		authority := u64(uintptr(&rings.authority[u64(i) * authoritySize]))
+		authority := ring_authority(rings, i, authorityPages)
 		buf[count] = {
-			phys    = authority,
-			logical = authority,
-			size    = slot,
-			flags   = {.Write},
+			phys     = authority,
+			logical  = authority,
+			size     = slot * shared.PAGE_SIZE,
+			pageSize = ._4KB,
+			flags    = {.Write},
 		}
-		count += 1
+		buf[count + 1] = {
+			phys     = u64(ring.handle),
+			logical  = u64(ring.handle),
+			size     = shared.PAGE_SIZE,
+			pageSize = ._4KB,
+			flags    = {.Present, .NX, .KernelObject, .ObjectHead},
+		}
+		count += 2
 
 	}
-	if count > 0 do syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Add) or_return
+	if count > 0 do syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Share) or_return
 	return .None
+}
 
+ring_authority :: proc "contextless" (rings: diskhelpers.NvmeRings, ring: int, authorityPages: u64) -> u64 {
+	assert_contextless(rings.authority != 0)
+	return rings.authority + u64(ring) * authorityPages * shared.PAGE_SIZE
 }

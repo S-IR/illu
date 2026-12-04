@@ -6,14 +6,12 @@ import "../lib/spinlock"
 import "../lib/syscalls"
 import "../lib/userschedule"
 import "base:intrinsics"
-import "core:container/bit_array"
 import "core:mem"
 import "pmm"
 import "print"
 
 GRANT_SLICE_MS :: 5
 GRANT_VIRTUAL_TIME_SPAN :: u64(1) << 62
-CPU_GRANT_STARTING_CAPACITY :: 128
 SLEEPER_POLLS_PER_MS :: 10
 
 #assert(userschedule.SCHED_WEIGHT_TOTAL <= u64(1) << 20)
@@ -24,22 +22,97 @@ SLEEPER_POLLS_PER_MS :: 10
 IdleLevel :: distinct u8
 
 CpuGrant :: struct {
-	saveArea:         ^userschedule.UserSaveArea,
-	saveAreaUnderlay: ^MemoryUnderlay,
-	entry:            u64,
-	weight:           u64,
-	domain:           ^ProtectionDomain,
-	virtualTime:      u64,
-	idleLevel:        IdleLevel,
+	saveArea:    ^userschedule.UserSaveArea,
+	entry:       u64,
+	weight:      u64,
+	domain:      ^ProtectionDomain,
+	virtualTime: u64,
+	idleLevel:   IdleLevel,
 }
 
 WaitTarget :: struct {
 	addr, oldValue, deadline: u64,
 }
 
-SleepingGrant :: struct {
+GrantEntry :: struct {
 	using grant: CpuGrant,
 	using wait:  WaitTarget,
+}
+
+GrantPlace :: enum u8 {
+	None,
+	Current,
+	Ready,
+	Sleeping,
+}
+
+grant_ready :: proc "contextless" (cpu: ^CpuState) -> []GrantEntry {
+	return cpu.queue[len(cpu.queue) - cpu.readyCount:]
+}
+
+grant_sleepers :: proc "contextless" (cpu: ^CpuState) -> []GrantEntry {
+	return cpu.queue[:cpu.sleepCount]
+}
+
+grant_queue_has_room :: proc "contextless" (cpu: ^CpuState) -> bool {
+	return cpu.readyCount + cpu.sleepCount < len(cpu.queue)
+}
+
+grant_ready_remove :: proc "contextless" (cpu: ^CpuState, idx: int) {
+	ready := grant_ready(cpu)
+	print.kassert(idx >= 0 && idx < len(ready))
+	copy(ready[1:idx + 1], ready[:idx])
+	cpu.readyCount -= 1
+}
+
+grant_sleep_push :: proc "contextless" (cpu: ^CpuState, entry: GrantEntry) {
+	print.kassert(grant_queue_has_room(cpu))
+	cpu.queue[cpu.sleepCount] = entry
+	cpu.sleepCount += 1
+}
+
+grant_sleep_remove :: proc "contextless" (cpu: ^CpuState, idx: int) {
+	print.kassert(idx >= 0 && idx < cpu.sleepCount)
+	cpu.queue[idx] = cpu.queue[cpu.sleepCount - 1]
+	cpu.sleepCount -= 1
+}
+
+grant_queue_grow_bytes :: proc "contextless" (cpu: ^CpuState) -> u64 {
+	return 2 * cpu.queueMem.size
+}
+
+grant_queue_view :: proc "contextless" (r: PhysRange) -> []GrantEntry {
+	print.kassert(r.phys % shared.PAGE_SIZE == 0 && r.size % shared.PAGE_SIZE == 0 && r.size > 0)
+	return ([^]GrantEntry)(pmm.phys_to_ptr(r.phys))[:r.size / size_of(GrantEntry)]
+}
+
+syscall_grant_queue_grow :: proc(cpuIdx, memPhys, memSize: u64) -> shared.Error {
+	caller := gs_read_cpustate().currentGrant.domain
+	assert(caller != nil)
+	if cpuIdx >= u64(len(kernelState.cpus)) do return .InvalidCpu
+	cpu := &kernelState.cpus[cpuIdx]
+
+	old: PhysRange
+	{
+		domain_write_lock(caller)
+		kernel_take_check_NO_LOCK(caller, memPhys, memSize) or_return
+
+		cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
+		spinlock.lock(&cpu.lock, cpuGuards)
+		defer spinlock.unlock(&cpu.lock, cpuGuards)
+
+		if memSize <= cpu.queueMem.size do return .InvalidSize
+		kernel_give_NO_LOCK(caller, memPhys, memSize)
+		next := grant_queue_view({memPhys, memSize})
+		assert(len(next) > len(cpu.queue))
+		copy(next[:cpu.sleepCount], grant_sleepers(cpu))
+		copy(next[len(next) - cpu.readyCount:], grant_ready(cpu))
+		old = cpu.queueMem
+		cpu.queueMem = {memPhys, memSize}
+		cpu.queue = next
+	}
+	kernel_release(old)
+	return .None
 }
 
 SyscallFrame :: struct {
@@ -102,76 +175,91 @@ grant_arm_slice :: proc "contextless" (cpu: ^CpuState) {
 
 grant_arm_slice_if_contended :: proc "contextless" (cpu: ^CpuState) {
 	if cpu.sliceArmed || cpu.currentGrant.domain == nil do return
-	cpuGuards := [][]u8 {
-		mem.ptr_to_bytes(cpu),
-		mem.slice_to_bytes(cpu.grants[:]),
-		mem.slice_to_bytes(cpu.sleepers[:]),
-	}
+	cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 	spinlock.lock(&cpu.lock, cpuGuards)
-	waiting := len(cpu.grants) > 0
+	waiting := cpu.readyCount > 0
 	spinlock.unlock(&cpu.lock, cpuGuards)
 	if waiting do grant_arm_slice(cpu)
 }
 
-grant_enqueue :: proc(cpu: ^CpuState, grant: CpuGrant) -> mem.Allocator_Error {
+grant_enqueue :: proc(cpu: ^CpuState, grant: CpuGrant) {
 	assert(grant.domain != nil)
 	assert(grant.saveArea != nil)
 	assert(grant.entry != 0 && grant.entry < USER_ADDR_END)
 	assert(grant.weight > 0 && grant.weight <= userschedule.SCHED_WEIGHT_TOTAL)
 	assert(grant.virtualTime - cpu.floorVirtualTime < GRANT_VIRTUAL_TIME_SPAN)
-	low, high := 0, len(cpu.grants)
+	assert(grant_queue_has_room(cpu))
+	old := grant_ready(cpu)
+	low, high := 0, len(old)
 	for low < high {
 		mid := low + (high - low) / 2
-		if i64(grant.virtualTime - cpu.grants[mid].virtualTime) > 0 {
-			high = mid
-		} else {
+		if i64(grant.virtualTime - old[mid].virtualTime) >= 0 {
 			low = mid + 1
+		} else {
+			high = mid
 		}
 	}
-	_ = inject_at(&cpu.grants, low, grant) or_return
-	return .None
+	cpu.readyCount += 1
+	ready := grant_ready(cpu)
+	copy(ready[:low], ready[1:low + 1])
+	ready[low] = {grant = grant}
 }
 
-grant_find_locked :: proc(
-	cpu: ^CpuState,
-	domain: ^ProtectionDomain,
-) -> (
-	grant: ^CpuGrant,
-	asleep: bool,
-) {
-	if cpu.currentGrant.domain == domain && cpu.currentGrant.weight > 0 do return &cpu.currentGrant, false
-	for &queued in cpu.grants {
-		if queued.domain == domain do return &queued, false
+grant_find_locked :: proc(cpu: ^CpuState, domain: ^ProtectionDomain) -> (place: GrantPlace, idx: int) {
+	if cpu.currentGrant.domain == domain && cpu.currentGrant.weight > 0 do return .Current, 0
+	for e, i in grant_ready(cpu) do if e.domain == domain do return .Ready, i
+	for e, i in grant_sleepers(cpu) do if e.domain == domain do return .Sleeping, i
+	return .None, 0
+}
+
+grant_at :: proc(cpu: ^CpuState, place: GrantPlace, idx: int) -> ^CpuGrant {
+	switch place {
+	case .Current:
+		return &cpu.currentGrant
+	case .Ready:
+		return &grant_ready(cpu)[idx].grant
+	case .Sleeping:
+		return &grant_sleepers(cpu)[idx].grant
+	case .None:
 	}
-	for &sleeper in cpu.sleepers {
-		if sleeper.domain == domain do return &sleeper.grant, true
-	}
-	return nil, false
+	unreachable()
+}
+
+wait_pin_release :: proc "contextless" (addr: u64) {
+	pmm.refs_release(&kernelState.pmm, addr, size_of(u64))
+}
+
+grant_save_area_release :: proc "contextless" (saveArea: ^userschedule.UserSaveArea) {
+	pmm.refs_release(&kernelState.pmm, u64(uintptr(saveArea)), size_of(userschedule.UserSaveArea))
 }
 
 grant_kill_locked :: proc(cpu: ^CpuState, domain: ^ProtectionDomain) {
-	grant, asleep := grant_find_locked(cpu, domain)
-	assert(grant != nil)
-	killed := grant^
+	place, idx := grant_find_locked(cpu, domain)
+	assert(place != .None)
+	killed := grant_at(cpu, place, idx)^
 	assert(killed.weight > 0)
 
-	switch {
-	case grant == &cpu.currentGrant:
-		intrinsics.atomic_store(&grant.weight, 0)
+	switch place {
+	case .Current:
+		intrinsics.atomic_store(&cpu.currentGrant.weight, 0)
 		cpu_kick(cpu)
-	case asleep:
-		sleeper := container_of(grant, SleepingGrant, "grant")
-		unordered_remove(&cpu.sleepers, mem.ptr_sub(sleeper, &cpu.sleepers[0]))
-		memory_underlay_release(killed.saveAreaUnderlay)
-	case:
-		ordered_remove(&cpu.grants, mem.ptr_sub(grant, &cpu.grants[0]))
-		memory_underlay_release(killed.saveAreaUnderlay)
+	case .Sleeping:
+		wait_pin_release(grant_sleepers(cpu)[idx].addr)
+		grant_sleep_remove(cpu, idx)
+		grant_save_area_release(killed.saveArea)
+	case .Ready:
+		grant_ready_remove(cpu, idx)
+		grant_save_area_release(killed.saveArea)
+	case .None:
+		unreachable()
 	}
+	assert(cpu.grantTotal > 0)
+	cpu.grantTotal -= 1
 
 	domain.weightFree += killed.weight
 	assert(domain.weightFree <= userschedule.SCHED_WEIGHT_TOTAL)
-	unset := bit_array.unset(&domain.grantCpus, cpu_index(cpu))
-	assert(unset)
+	wasSet := cpu_bit_put(domain.grantCpus, cpu_index(cpu), false)
+	assert(wasSet)
 
 	info := cpu_info(cpu)
 	assert(info.grantedWeight >= killed.weight)
@@ -184,57 +272,52 @@ grant_spawn :: proc(
 	saveArea: ^userschedule.UserSaveArea,
 	entry: u64,
 	weight: u64,
-) -> shared.Error {
+) -> (
+	growBytes: u64,
+	err: shared.Error,
+) {
 	assert(domain != nil)
 	assert(cpu != nil)
 
-	if saveArea == nil || uintptr(saveArea) % align_of(userschedule.UserSaveArea) != 0 do return .InvalidSaveArea
-	if entry == 0 || entry >= USER_ADDR_END do return .InvalidEntry
+	if saveArea == nil || uintptr(saveArea) % align_of(userschedule.UserSaveArea) != 0 do return 0, .InvalidSaveArea
+	if entry == 0 || entry >= USER_ADDR_END do return 0, .InvalidEntry
 
 	domain_write_lock(domain)
 
-	if bit_array.get(&domain.grantCpus, cpu_index(cpu)) do return .AlreadyOnCpu
-	if weight == 0 || weight > domain.weightFree do return .InsufficientWeight
+	if !domain_live_NO_LOCK(domain) do return 0, .InvalidHandle
+	if cpu_bit_get(domain.grantCpus, cpu_index(cpu)) do return 0, .AlreadyOnCpu
+	if weight == 0 || weight > domain.weightFree do return 0, .InsufficientWeight
 	saveAreaAddr := u64(uintptr(saveArea))
-	if !user_mapped_range_accessible_NO_LOCK(domain, saveAreaAddr, size_of(userschedule.UserSaveArea), true) do return .InvalidSaveArea
-	resources := domain_resources(domain)
-	ownerIdx, owned := resource_find_containing(resources, saveAreaAddr)
-	assert(owned)
-	ownerEnd := resources.phys[ownerIdx] + resources.size[ownerIdx]
-	if saveAreaAddr + size_of(userschedule.UserSaveArea) > ownerEnd do return .InvalidSaveArea
-	saveAreaUnderlay := resources.underlay[ownerIdx]
+	if !range_held_NO_LOCK(domain, saveAreaAddr, size_of(userschedule.UserSaveArea), {.Write, .Mapped, .Ram}) do return 0, .InvalidSaveArea
 
 	info := cpu_info(cpu)
-	if !intrinsics.atomic_load(&info.online) do return .InvalidCpu
+	if !intrinsics.atomic_load(&info.online) do return 0, .InvalidCpu
 
 	{
-		cpuGuards := [][]u8 {
-			mem.ptr_to_bytes(cpu),
-			mem.slice_to_bytes(cpu.grants[:]),
-			mem.slice_to_bytes(cpu.sleepers[:]),
-		}
+		cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 		spinlock.lock(&cpu.lock, cpuGuards)
 		defer spinlock.unlock(&cpu.lock, cpuGuards)
 
+		if cpu.grantTotal >= len(cpu.queue) do return grant_queue_grow_bytes(cpu), .GrantQueueFull
+		cpu.grantTotal += 1
 		grant := CpuGrant {
-			saveArea         = saveArea,
-			saveAreaUnderlay = saveAreaUnderlay,
-			entry            = entry,
-			weight           = weight,
-			domain           = domain,
-			virtualTime      = cpu.floorVirtualTime + grant_charge(weight),
-			idleLevel        = IdleLevel(max(info.idleCount, 1) - 1),
+			saveArea    = saveArea,
+			entry       = entry,
+			weight      = weight,
+			domain      = domain,
+			virtualTime = cpu.floorVirtualTime + grant_charge(weight),
+			idleLevel   = IdleLevel(max(info.idleCount, 1) - 1),
 		}
-		if grant_enqueue(cpu, grant) != nil do return .OutOfMemory
+		grant_enqueue(cpu, grant)
 		intrinsics.atomic_store(&info.grantedWeight, info.grantedWeight + weight)
 	}
 
-	memory_underlay_increment(saveAreaUnderlay)
+	pmm.refs_take(&kernelState.pmm, saveAreaAddr, size_of(userschedule.UserSaveArea))
 	domain.weightFree -= weight
-	set := bit_array.set(&domain.grantCpus, cpu_index(cpu))
-	assert(set)
+	wasSet := cpu_bit_put(domain.grantCpus, cpu_index(cpu), true)
+	assert(!wasSet)
 	cpu_kick(cpu)
-	return .None
+	return 0, .None
 }
 
 grant_edit :: proc(domain: ^ProtectionDomain, cpu: ^CpuState, weight: u64) -> shared.Error {
@@ -243,13 +326,10 @@ grant_edit :: proc(domain: ^ProtectionDomain, cpu: ^CpuState, weight: u64) -> sh
 
 	domain_write_lock(domain)
 
-	if !bit_array.get(&domain.grantCpus, cpu_index(cpu)) do return .NotOnCpu
+	if !domain_live_NO_LOCK(domain) do return .InvalidHandle
+	if !cpu_bit_get(domain.grantCpus, cpu_index(cpu)) do return .NotOnCpu
 
-	cpuGuards := [][]u8 {
-		mem.ptr_to_bytes(cpu),
-		mem.slice_to_bytes(cpu.grants[:]),
-		mem.slice_to_bytes(cpu.sleepers[:]),
-	}
+	cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 	spinlock.lock(&cpu.lock, cpuGuards)
 	defer spinlock.unlock(&cpu.lock, cpuGuards)
 
@@ -258,8 +338,9 @@ grant_edit :: proc(domain: ^ProtectionDomain, cpu: ^CpuState, weight: u64) -> sh
 		return .None
 	}
 
-	grant, _ := grant_find_locked(cpu, domain)
-	assert(grant != nil)
+	place, idx := grant_find_locked(cpu, domain)
+	assert(place != .None)
+	grant := grant_at(cpu, place, idx)
 	assert(grant.weight + domain.weightFree <= userschedule.SCHED_WEIGHT_TOTAL)
 	if weight > grant.weight + domain.weightFree do return .InsufficientWeight
 
@@ -276,12 +357,8 @@ grant_kill_all :: proc(domain: ^ProtectionDomain) {
 		domain_write_lock(domain)
 
 		for &cpu in kernelState.cpus {
-			if !bit_array.get(&domain.grantCpus, cpu_index(&cpu)) do continue
-			cpuGuards := [][]u8 {
-				mem.ptr_to_bytes(&cpu),
-				mem.slice_to_bytes(cpu.grants[:]),
-				mem.slice_to_bytes(cpu.sleepers[:]),
-			}
+			if !cpu_bit_get(domain.grantCpus, cpu_index(&cpu)) do continue
+			cpuGuards := [][]byte{mem.ptr_to_bytes(&cpu)}
 			spinlock.lock(&cpu.lock, cpuGuards)
 			grant_kill_locked(&cpu, domain)
 			spinlock.unlock(&cpu.lock, cpuGuards)
@@ -306,17 +383,13 @@ grant_leave_if_killed :: proc(cpu: ^CpuState) {
 }
 
 grant_drop_current :: proc(cpu: ^CpuState) {
-	cpuGuards := [][]u8 {
-		mem.ptr_to_bytes(cpu),
-		mem.slice_to_bytes(cpu.grants[:]),
-		mem.slice_to_bytes(cpu.sleepers[:]),
-	}
+	cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 	spinlock.lock(&cpu.lock, cpuGuards)
 	dropped := cpu.currentGrant
 	cpu.currentGrant = {}
 	spinlock.unlock(&cpu.lock, cpuGuards)
 	assert(dropped.weight == 0)
-	if dropped.saveAreaUnderlay != nil do memory_underlay_release(dropped.saveAreaUnderlay)
+	if dropped.saveArea != nil do grant_save_area_release(dropped.saveArea)
 }
 
 @(export)
@@ -328,27 +401,25 @@ grant_loop :: proc "c" () -> ! {
 
 	for {
 		cpu_cli()
+		rings_zombie_reap()
 		if next, contended, ok := grant_pop(cpu); ok do grant_run(cpu, next, contended)
 		cpu_sleep(cpu)
 	}
 }
 
 grant_pop :: proc(cpu: ^CpuState) -> (next: CpuGrant, contended, ok: bool) {
-	cpuGuards := [][]u8 {
-		mem.ptr_to_bytes(cpu),
-		mem.slice_to_bytes(cpu.grants[:]),
-		mem.slice_to_bytes(cpu.sleepers[:]),
-	}
+	cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 	spinlock.lock(&cpu.lock, cpuGuards)
 	defer spinlock.unlock(&cpu.lock, cpuGuards)
 	grant_wake_locked(cpu)
-	if len(cpu.grants) == 0 do return {}, false, false
-	next = pop(&cpu.grants)
+	if cpu.readyCount == 0 do return {}, false, false
+	next = grant_ready(cpu)[0].grant
+	cpu.readyCount -= 1
 	assert(next.weight > 0)
 	assert(next.virtualTime - cpu.floorVirtualTime < GRANT_VIRTUAL_TIME_SPAN)
 	cpu.floorVirtualTime = next.virtualTime
 	cpu.currentGrant = next
-	return next, len(cpu.grants) > 0 || len(cpu.sleepers) > 0, true
+	return next, cpu.readyCount > 0 || cpu.sleepCount > 0, true
 }
 
 grant_run :: proc(cpu: ^CpuState, next: CpuGrant, contended: bool) -> ! {
@@ -389,33 +460,30 @@ sleep_target :: proc(
 	idleLevel: IdleLevel,
 ) {
 	info := cpu_info(cpu)
-	cpuGuards := [][]u8 {
-		mem.ptr_to_bytes(cpu),
-		mem.slice_to_bytes(cpu.grants[:]),
-		mem.slice_to_bytes(cpu.sleepers[:]),
-	}
+	cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 	spinlock.lock(&cpu.lock, cpuGuards)
 	defer spinlock.unlock(&cpu.lock, cpuGuards)
 	watched = &info.grantedWeight
 	watchedOld = intrinsics.atomic_load(watched)
 	deadline = max(u64)
 	idleLevel = IdleLevel(max(info.idleCount, 1) - 1)
-	for sleeper in cpu.sleepers {
+	sleepers := grant_sleepers(cpu)
+	for sleeper in sleepers {
 		deadline = min(deadline, sleeper.deadline)
 		idleLevel = min(idleLevel, sleeper.idleLevel)
 	}
-	if len(cpu.sleepers) > 0 {
-		watched = (^u64)(pmm.phys_to_ptr(cpu.sleepers[0].addr))
-		watchedOld = cpu.sleepers[0].oldValue
+	if len(sleepers) > 0 {
+		watched = (^u64)(pmm.phys_to_ptr(sleepers[0].addr))
+		watchedOld = sleepers[0].oldValue
 	}
-	if len(cpu.sleepers) > 1 || (len(cpu.sleepers) > 0 && info.idleCount == 0) do deadline = min(deadline, ah.rdtsc_asm() + tscTicksPerMs / SLEEPER_POLLS_PER_MS)
+	if len(sleepers) > 1 || (len(sleepers) > 0 && info.idleCount == 0) do deadline = min(deadline, ah.rdtsc_asm() + tscTicksPerMs / SLEEPER_POLLS_PER_MS)
 	return
 }
 
 grant_wake_locked :: proc(cpu: ^CpuState) {
 	now := ah.rdtsc_asm()
-	for idx := len(cpu.sleepers) - 1; idx >= 0; idx -= 1 {
-		sleeper := cpu.sleepers[idx]
+	for idx := cpu.sleepCount - 1; idx >= 0; idx -= 1 {
+		sleeper := grant_sleepers(cpu)[idx]
 		changed :=
 			intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(sleeper.addr))) != sleeper.oldValue
 		if !changed && now < sleeper.deadline do continue
@@ -424,9 +492,9 @@ grant_wake_locked :: proc(cpu: ^CpuState) {
 		saveArea.rax = u64(result)
 		grant := sleeper.grant
 		if i64(grant.virtualTime - cpu.floorVirtualTime) < 0 do grant.virtualTime = cpu.floorVirtualTime
-		unordered_remove(&cpu.sleepers, idx)
-		err := grant_enqueue(cpu, grant)
-		print.kensure(err == nil, "grant_wake_locked: requeue failed")
+		grant_sleep_remove(cpu, idx)
+		wait_pin_release(sleeper.addr)
+		grant_enqueue(cpu, grant)
 	}
 }
 
@@ -456,32 +524,29 @@ grant_fault :: proc(cpu: ^CpuState, frame: ^InterruptFrame) -> ! {
 }
 grant_switch_out :: proc(cpu: ^CpuState, wait: Maybe(WaitTarget)) -> ! {
 	kernel_switch_cr3()
-	released: ^MemoryUnderlay
+	released: ^userschedule.UserSaveArea
+	releasedPin: u64
 	{
-		cpuGuards := [][]u8 {
-			mem.ptr_to_bytes(cpu),
-			mem.slice_to_bytes(cpu.grants[:]),
-			mem.slice_to_bytes(cpu.sleepers[:]),
-		}
+		cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 		spinlock.lock(&cpu.lock, cpuGuards)
 		defer spinlock.unlock(&cpu.lock, cpuGuards)
 		grant := cpu.currentGrant
 		killed := grant.weight == 0
 		switch {
 		case killed:
-			released = grant.saveAreaUnderlay
+			released = grant.saveArea
+			if wait != nil do releasedPin = wait.?.addr
 		case wait != nil:
 			grant.virtualTime += grant_charge(grant.weight)
-			_, err := append(&cpu.sleepers, SleepingGrant{grant = grant, wait = wait.?})
-			print.kensure(err == nil, "grant_switch_out: sleep failed")
+			grant_sleep_push(cpu, {grant = grant, wait = wait.?})
 		case:
 			grant.virtualTime += grant_charge(grant.weight)
-			err := grant_enqueue(cpu, grant)
-			print.kensure(err == nil, "grant_switch_out: requeue failed")
+			grant_enqueue(cpu, grant)
 		}
 		cpu.currentGrant = {}
 	}
-	if released != nil do memory_underlay_release(released)
+	if releasedPin != 0 do wait_pin_release(releasedPin)
+	if released != nil do grant_save_area_release(released)
 	run_abort()
 }
 
@@ -495,13 +560,23 @@ syscall_wait_on :: proc(addr, oldValue, deadline: u64) -> shared.Error {
 	if addr % 8 != 0 do return .InvalidAddress
 	{
 		domain_read_lock(domain)
-		if !user_mapped_range_accessible_NO_LOCK(domain, addr, 8, false) do return .InvalidAddress
+		if !range_held_NO_LOCK(domain, addr, size_of(u64), {.Mapped, .Ram}) do return .InvalidAddress
+		pmm.refs_take(&kernelState.pmm, addr, size_of(u64))
 	}
-	if intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(addr))) != oldValue do return .None
-	if ah.rdtsc_asm() >= deadline do return .Timeout
-
 	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(u64(uintptr(grant.saveArea))))
-	if saveArea.control.restoring do return .InvalidSaveArea
+	early: Maybe(shared.Error)
+	switch {
+	case intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(addr))) != oldValue:
+		early = .None
+	case ah.rdtsc_asm() >= deadline:
+		early = .Timeout
+	case saveArea.control.restoring:
+		early = .InvalidSaveArea
+	}
+	if earlyErr, ok := early.?; ok {
+		wait_pin_release(addr)
+		return earlyErr
+	}
 	syscall_save_area_store(cpu, saveArea)
 	grant_switch_out(cpu, WaitTarget{addr = addr, oldValue = oldValue, deadline = deadline})
 }
@@ -529,11 +604,7 @@ grant_exit :: proc() -> ! {
 	domain := cpu.currentGrant.domain
 	if domain != nil && intrinsics.atomic_load(&cpu.currentGrant.weight) != 0 {
 		domain_write_lock(domain)
-		cpuGuards := [][]u8 {
-			mem.ptr_to_bytes(cpu),
-			mem.slice_to_bytes(cpu.grants[:]),
-			mem.slice_to_bytes(cpu.sleepers[:]),
-		}
+		cpuGuards := [][]byte{mem.ptr_to_bytes(cpu)}
 		spinlock.lock(&cpu.lock, cpuGuards)
 		if cpu.currentGrant.weight != 0 do grant_kill_locked(cpu, domain)
 		spinlock.unlock(&cpu.lock, cpuGuards)
@@ -542,45 +613,22 @@ grant_exit :: proc() -> ! {
 	run_abort()
 }
 
-syscall_grant_spawn :: proc(handle: int, cpuIdx, saveAreaPtr, weight, entry: u64) -> shared.Error {
-	poolGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.protDomainPool),
-		mem.slice_to_bytes(kernelState.protDomainPool.prots[:]),
-		mem.slice_to_bytes(kernelState.protDomainPool.freeSlots[:]),
-	}
-	spinlock.rw_read_lock(&kernelState.protDomainPool.rwLock, poolGuards)
-	defer spinlock.rw_read_unlock(&kernelState.protDomainPool.rwLock, poolGuards)
-
-	target, targetCpu := grant_syscall_target_NO_LOCK(handle, cpuIdx) or_return
+syscall_grant_spawn :: proc(handle: int, cpuIdx, saveAreaPtr, weight, entry: u64) -> (growBytes: u64, err: shared.Error) {
+	caller := gs_read_cpustate().currentGrant.domain
+	assert(caller != nil)
+	if cpuIdx >= u64(len(kernelState.cpus)) do return 0, .InvalidCpu
+	target, pinned, targetErr := protdomain_resolve_target(handle, caller)
+	if targetErr != .None do return 0, targetErr
+	defer if pinned do domain_unpin(target)
 	saveArea := (^userschedule.UserSaveArea)(uintptr(saveAreaPtr))
-	return grant_spawn(target, targetCpu, saveArea, entry, weight)
+	return grant_spawn(target, &kernelState.cpus[cpuIdx], saveArea, entry, weight)
 }
 
 syscall_grant_edit :: proc(handle: int, cpuIdx, weight: u64) -> shared.Error {
-	poolGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.protDomainPool),
-		mem.slice_to_bytes(kernelState.protDomainPool.prots[:]),
-		mem.slice_to_bytes(kernelState.protDomainPool.freeSlots[:]),
-	}
-	spinlock.rw_read_lock(&kernelState.protDomainPool.rwLock, poolGuards)
-	defer spinlock.rw_read_unlock(&kernelState.protDomainPool.rwLock, poolGuards)
-
-	target, targetCpu := grant_syscall_target_NO_LOCK(handle, cpuIdx) or_return
-	return grant_edit(target, targetCpu, weight)
-}
-
-grant_syscall_target_NO_LOCK :: proc(
-	handle: int,
-	cpuIdx: u64,
-) -> (
-	target: ^ProtectionDomain,
-	targetCpu: ^CpuState,
-	err: shared.Error,
-) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
-	if cpuIdx >= u64(len(kernelState.cpus)) do return nil, nil, .InvalidCpu
-
-	target = protdomain_resolve_target_NO_LOCK(handle, caller) or_return
-	return target, &kernelState.cpus[cpuIdx], .None
+	if cpuIdx >= u64(len(kernelState.cpus)) do return .InvalidCpu
+	target, pinned := protdomain_resolve_target(handle, caller) or_return
+	defer if pinned do domain_unpin(target)
+	return grant_edit(target, &kernelState.cpus[cpuIdx], weight)
 }

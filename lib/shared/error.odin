@@ -56,5 +56,8 @@ Error :: enum u64 {
 	InvalidRing,
 	RingFull,
 	Busy,
-	TableFull,
+	NoTable,
+	Taken,
+	NotRam,
+	GrantQueueFull,
 }

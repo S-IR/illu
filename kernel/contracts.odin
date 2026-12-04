@@ -1,68 +1,86 @@
 package kernel
 import "../lib/shared"
-import "../lib/spinlock"
 import "../lib/syscalls"
 import "base:intrinsics"
 import "core:encoding/endian"
 import "core:mem"
 import "pmm"
+import "print"
 
-syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (err: shared.Error) {
+ContractRules :: struct {
+	r, w:       []syscalls.ContractRule,
+	base, size: u64,
+	entryCount: u64,
+	mem:        PhysRange,
+}
+#assert(size_of(ContractRules) <= syscalls.CONTRACT_HEADER_BYTES)
+#assert(syscalls.CONTRACT_HEADER_BYTES % align_of(syscalls.ContractRule) == 0)
+
+syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (info: u64, err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 
-	if size == 0 do return .InvalidRegion
-	upperBound, overflown := intrinsics.overflow_add(phys, size)
-	if overflown do return .InvalidRegion
+	if phys % shared.PAGE_SIZE != 0 || size % shared.PAGE_SIZE != 0 do return 0, .InvalidRegion
+	if _, ok := user_range_end(phys, size); !ok do return 0, .InvalidRegion
 
 	desc: [1]syscalls.ContractDesc
-	if !user_copy_in(caller, desc[:], descPtr) do return .InvalidAddress
+	if !user_copy_in(caller, desc[:], descPtr) do return 0, .InvalidAddress
+	d := desc[0]
+	if d.rCount == 0 && d.wCount == 0 do return 0, .InvalidRules
+	memSize, sizeOk := syscalls.contract_mem_bytes(d.rCount, d.wCount)
+	if !sizeOk || memSize != d.memSize do return 0, .InvalidRules
+	if ranges_overlap({phys, size}, {d.memPtr, memSize}) do return 0, .InvalidRegion
 
-	if desc[0].rCount == 0 && desc[0].wCount == 0 do return .InvalidRules
-	rRules := contract_rules_copy_in(caller, desc[0].rPtr, desc[0].rCount, false) or_return
-	defer if err != .None do delete(rRules)
-
-	wRules := contract_rules_copy_in(caller, desc[0].wPtr, desc[0].wCount, true) or_return
-	defer if err != .None do delete(wRules)
-	poolGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.protDomainPool),
-		mem.slice_to_bytes(kernelState.protDomainPool.prots[:]),
-		mem.slice_to_bytes(kernelState.protDomainPool.freeSlots[:]),
-	}
-	spinlock.rw_read_lock(&kernelState.protDomainPool.rwLock, poolGuards)
-	defer spinlock.rw_read_unlock(&kernelState.protDomainPool.rwLock, poolGuards)
-
-	target := protdomain_resolve_target_NO_LOCK(handle, caller) or_return
+	target, pinned := protdomain_resolve_target(handle, caller) or_return
+	defer if pinned do domain_unpin(target)
 	domains_write_lock(caller, target)
 	defer domains_write_unlock(caller, target)
+	if !domain_live_NO_LOCK(target) do return 0, .InvalidHandle
 
-	ownerIdx, owned := resource_find_containing(domain_resources(caller), phys)
-	if !owned do return .NotOwned
-	owner := domain_resources(caller)[ownerIdx]
-	if upperBound > owner.phys + owner.size do return .NotOwned
-	if resource_contracted(owner) do return .NotOwned
-	if len(wRules) > 0 && .Write not_in owner.flags do return .NoPermission
+	need := HoldNeeds{.Ram}
+	if d.wCount > 0 do need += {.Write}
+	if !range_held_NO_LOCK(caller, phys, size, need) do return 0, .NotOwned
+	slots_free_NO_LOCK(target, phys, size, 0) or_return
+	kernel_take_check_NO_LOCK(caller, d.memPtr, memSize) or_return
 
-	if resource_overlaps(domain_resources(target), phys, size) do return .InvalidRegion
-	if resource_table_room(target) == 0 do return .TableFull
+	zero_phys(d.memPtr, memSize)
+	rules := (^ContractRules)(pmm.phys_to_ptr(d.memPtr))
+	all := ([^]syscalls.ContractRule)(pmm.phys_to_ptr(d.memPtr + syscalls.CONTRACT_HEADER_BYTES))[:d.rCount + d.wCount]
+	r, w := all[:d.rCount], all[d.rCount:]
+	if !rules_copy_in_NO_LOCK(caller, r, d.rPtr) || !rules_copy_in_NO_LOCK(caller, w, d.wPtr) do return 0, .InvalidAddress
+	if !contract_validate(r, false) || !contract_validate(w, true) do return 0, .InvalidRules
 
-
-	contracted := owner
-	contracted.phys, contracted.logical = phys, phys
-	contracted.size = size
-	contracted.flags = {}
-	contracted.contract = new(ContractRules)
-	if contracted.contract == nil do return .OutOfMemory
-	contracted.contract^ = {
-		r = rRules,
-		w = wRules,
+	kernel_take_NO_LOCK(caller, d.memPtr, memSize, false)
+	rules^ = {
+		r          = r,
+		w          = w,
+		base       = phys,
+		size       = size,
+		entryCount = size / shared.PAGE_SIZE,
+		mem        = {d.memPtr, memSize},
 	}
-	_, insertErr := resource_insert(target, contracted)
-	assert(insertErr == .None)
+	for page := phys; page < phys + size; page += shared.PAGE_SIZE {
+		slot, _, state := pmm.slot_find(target.pml4, page, 0)
+		assert(state == .Free)
+		slot^ = pmm.entry_contracted(d.memPtr)
+	}
+	pmm.refs_take(&kernelState.pmm, phys, size)
+	return 0, .None
+}
 
-	memory_underlay_increment(owner.underlay)
-	return .None
+rules_copy_in_NO_LOCK :: proc "contextless" (
+	domain: ^ProtectionDomain,
+	dst: []syscalls.ContractRule,
+	src: u64,
+) -> bool {
+	return len(dst) == 0 || user_copy_in_NO_LOCK(domain, dst, src)
+}
 
+contract_entry_drop_NO_LOCK :: proc "contextless" (rulesPhys: u64) {
+	rules := (^ContractRules)(pmm.phys_to_ptr(rulesPhys))
+	print.kassert(rules.entryCount > 0)
+	rules.entryCount -= 1
+	if rules.entryCount == 0 do kernel_release(rules.mem)
 }
 
 syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: shared.Error) {
@@ -82,22 +100,23 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 	{
 		domain_read_lock(caller)
 
-		idx, found := resource_find_containing(domain_resources(caller), dst)
+		end, inRange := user_range_end(dst, bufLen)
+		if !inRange do return .NotOwned
+		leaf, found := pmm.leaf_find(caller.pml4, dst)
 		if !found do return .NotOwned
-		res := domain_resources(caller)[idx]
-		end, overflow := intrinsics.overflow_add(dst, bufLen)
-		if overflow || end > res.phys + res.size do return .OutOfBounds
-
-
-		if resource_contracted(res) {
-			rules := res.contract.w if dir == .Write else res.contract.r
-			if len(rules) == 0 do return .Denied
-			_, ok := contract_run_NO_LOCK(rules, slot, dst - res.phys, caller, nil)
-			if !ok do return .Denied
+		if rulesPhys := pmm.entry_rules(leaf.slot^); rulesPhys != 0 {
+			last, lastFound := pmm.leaf_find(caller.pml4, end - 1)
+			if !lastFound || pmm.entry_rules(last.slot^) != rulesPhys do return .OutOfBounds
+			rules := (^ContractRules)(pmm.phys_to_ptr(rulesPhys))
+			ruleset := rules.w if dir == .Write else rules.r
+			if len(ruleset) == 0 do return .Denied
+			if _, ok := contract_run_NO_LOCK(ruleset, slot, dst - rules.base, caller, nil); !ok do return .Denied
 		} else {
-			if dir == .Write && .Write not_in res.flags do return .Denied
+			if !leaf_holds(leaf, {}) do return .NotOwned
+			if !range_held_NO_LOCK(caller, dst, bufLen, {}) do return .OutOfBounds
+			if !pmm.range_is_ram(&kernelState.pmm, dst, bufLen) do return .NotRam
+			if dir == .Write && !range_held_NO_LOCK(caller, dst, bufLen, {.Write}) do return .Denied
 		}
-
 
 		ptr := pmm.phys_to_ptr(dst)
 		switch dir {
@@ -132,27 +151,6 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 	return .None
 }
 
-contract_rules_copy_in :: proc(
-	domain: ^ProtectionDomain,
-	ptr, count: u64,
-	isWrite: bool,
-) -> (
-	rules: []syscalls.ContractRule,
-	err: shared.Error,
-) {
-	if count == 0 do return nil, .None
-	_, overflown := intrinsics.overflow_mul(count, size_of(syscalls.ContractRule))
-
-	if overflown do return nil, .InvalidAddress
-	aErr: mem.Allocator_Error
-	rules, aErr = make([]syscalls.ContractRule, count)
-	if aErr != .None do return nil, .OutOfMemory
-	defer if err != .None do delete(rules)
-
-	if !user_copy_in(domain, rules, ptr) do return nil, .InvalidAddress
-	if !contract_validate(rules, isWrite) do return nil, .InvalidRules
-	return rules, .None
-}
 contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool {
 	for rule, pc in rules {
 		switch rule.op {
@@ -188,13 +186,13 @@ contract_run_NO_LOCK :: proc(
 	slot: []u8,
 	dstOffset: u64,
 	domain: ^ProtectionDomain,
-	pins: []^MemoryUnderlay,
+	pins: []PhysRange,
 ) -> (
 	used: u32,
 	ok: bool,
 ) {
 	assert(len(slot) <= syscalls.CONTRACT_ACCESS_MAX)
-	defer if !ok do for underlay in pins[:used] do memory_underlay_release(underlay)
+	defer if !ok do for pin in pins[:used] do pmm.refs_release(&kernelState.pmm, pin.phys, pin.size)
 	r: [8]u64
 	r[0] = dstOffset
 	r[1] = u64(len(slot))
@@ -252,12 +250,16 @@ contract_run_NO_LOCK :: proc(
 		case .Jge:
 			if r[rule.a] >= r[rule.b] do next = int(rule.imm)
 		case .Pin:
-			if !user_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], false) do return used, false
-			pinned, fits := resource_range_pin_NO_LOCK(domain, r[rule.a], r[rule.b], pins[used:])
-			if !fits do return used, false
-			used += u32(pinned)
+			if !range_held_NO_LOCK(domain, r[rule.a], r[rule.b], {}) do return used, false
+			if used >= u32(len(pins)) do return used, false
+			a := r[rule.a]
+			b := r[rule.b]
+			pmm.refs_take(&kernelState.pmm, a, b)
+			pins[used] = {a, b}
+			used += 1
 		case .HasPermR, .HasPermW:
-			if !user_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], rule.op == .HasPermW) do return used, false
+			need := HoldNeeds{.Write} if rule.op == .HasPermW else {}
+			if !range_held_NO_LOCK(domain, r[rule.a], r[rule.b], need) do return used, false
 		case .Accept:
 			return used, true
 		case .Copy, .ListR, .ListW:
@@ -269,11 +271,4 @@ contract_run_NO_LOCK :: proc(
 		pc = next
 	}
 	return used, false
-}
-
-contract_rules_free :: proc(c: ^ContractRules) {
-	if c == nil do return
-	delete(c.r)
-	delete(c.w)
-	free(c)
 }

@@ -29,11 +29,15 @@ CpuState :: struct #align (64) {
 	syscallScratch:   u64,
 	lock:             spinlock.Spinlock,
 	currentGrant:     CpuGrant,
-	grants:           [dynamic]CpuGrant,
-	sleepers:         [dynamic]SleepingGrant,
+	queue:            []GrantEntry,
+	queueMem:         PhysRange,
+	readyCount:       int,
+	sleepCount:       int,
+	grantTotal:       int,
 	floorVirtualTime: u64,
 	tlbAckGen:        u64,
-	pcidSeenGen:      []u64,
+	pcidSlots:        [PCID_SLOTS]PcidSlot,
+	pcidClock:        u64,
 	sliceArmed:       bool,
 }
 #assert(offset_of(CpuState, self) == 0)
@@ -69,17 +73,23 @@ cpus_init :: proc(apicIds: []u32) {
 	cpuCount := len(apicIds)
 
 	gdtsBytes := pmm.addr_round_up_to_page(u64(cpuCount) * size_of(GDT))
-	gdts = ([^]GDT)(uintptr(pmm.entry_region_alloc(&kernelState.pmm, gdtsBytes, guard = false)))[:cpuCount]
+	gdts = ([^]GDT)(
+		uintptr(pmm.entry_region_alloc(&kernelState.pmm, gdtsBytes, guard = false)),
+	)[:cpuCount]
 	cpusBytes := pmm.addr_round_up_to_page(u64(cpuCount) * size_of(CpuState))
-	kernelState.cpus = ([^]CpuState)(uintptr(pmm.entry_region_alloc(&kernelState.pmm, cpusBytes, guard = false)))[:cpuCount]
+	kernelState.cpus = ([^]CpuState)(
+		uintptr(pmm.entry_region_alloc(&kernelState.pmm, cpusBytes, guard = false)),
+	)[:cpuCount]
 
 	cpuInfosBytes := pmm.addr_round_up_to_page(cpu_infos_bytes(cpuCount))
-	cpuInfosPhys = pmm.alloc_zeroed(&kernelState.pmm, cpuInfosBytes)
+	cpuInfosPhys = pmm.boot_alloc(&kernelState.pmm, cpuInfosBytes)
 	print.kensure(cpuInfosPhys != 0, "cpus_init: cpu info alloc failed")
 	CpuInfos = (^userschedule.CpuInfoPage)(pmm.phys_to_ptr(cpuInfosPhys))
 	CpuInfos.cpuCount = u32(cpuCount)
 	print.kensure(tscTicksPerMs != 0, "cpus_init: lapic_init must calibrate the tsc first")
 	CpuInfos.tscTicksPerMs = tscTicksPerMs
+	CpuInfos.refsCount = u64(len(kernelState.pmm.refs))
+	shared_region_map()
 
 	for &cpu, idx in kernelState.cpus {
 		cpu_init(&cpu, apicIds[idx])
@@ -105,23 +115,21 @@ cpus_init :: proc(apicIds: []u32) {
 cpu_init :: proc(cpu: ^CpuState, apicId: u32) {
 	idx := cpu_index(cpu)
 	cpu.self = cpu
-	cpu.kernelStackTop = pmm.entry_region_alloc(&kernelState.pmm, KERNEL_STACK_PER_CPU_SIZE, guard = true) + KERNEL_STACK_PER_CPU_SIZE
+	cpu.kernelStackTop =
+		pmm.entry_region_alloc(&kernelState.pmm, KERNEL_STACK_PER_CPU_SIZE, guard = true) +
+		KERNEL_STACK_PER_CPU_SIZE
 	cpu_info(cpu).apicId = apicId
+	queuePhys := pmm.boot_alloc(&kernelState.pmm, shared.PAGE_SIZE)
+	print.kensure(queuePhys != 0, "cpu_init: grant queue alloc failed")
+	cpu.queueMem = {queuePhys, shared.PAGE_SIZE}
+	cpu.queue = grant_queue_view(cpu.queueMem)
 
-	aErr: runtime.Allocator_Error
-	cpu.grants, aErr = make([dynamic]CpuGrant, 0, CPU_GRANT_STARTING_CAPACITY)
-	print.kensure(aErr == nil, "OOM cpu_init: grants")
-	cpu.sleepers, aErr = make([dynamic]SleepingGrant, 0, CPU_GRANT_STARTING_CAPACITY)
-	print.kensure(aErr == nil, "OOM cpu_init: sleepers")
-	if cpuHasPCID {
-		cpu.pcidSeenGen, aErr = make([]u64, PCID_MAX)
-		print.kensure(aErr == nil, "OOM cpu_init: pcid generations")
-	}
 
 	gdt := &gdts[idx]
 	gdt_tss_fill(gdt)
 	gdt.tss.rsp[0] = cpu.kernelStackTop
-	gdt.tss.ist[0] = pmm.entry_region_alloc(&kernelState.pmm, IST_STACK_SIZE, guard = true) + IST_STACK_SIZE
+	gdt.tss.ist[0] =
+		pmm.entry_region_alloc(&kernelState.pmm, IST_STACK_SIZE, guard = true) + IST_STACK_SIZE
 }
 
 cpu_setup :: proc(cpu: ^CpuState) {
@@ -200,18 +208,34 @@ cpu_infos_bytes :: proc "contextless" (count: int) -> u64 {
 	return u64(size_of(userschedule.CpuInfoPage) + size_of(userschedule.CpuInfo) * count)
 }
 
-cpu_info_map :: proc(pml4: u64) {
+shared_region_map :: proc() {
 	assert(CpuInfos != nil)
 	assert(CpuInfos.cpuCount > 0)
 	bytes := cpu_infos_bytes(int(CpuInfos.cpuCount))
 	for offset := u64(0); offset < bytes; offset += shared.PAGE_SIZE {
 		pmm.map_page(
 			&kernelState.pmm,
-			pml4,
+			pmm.kernelPML4,
 			cpuInfosPhys + offset,
 			userschedule.CPU_INFO_ADDR + offset,
 			._4KB,
 			{.Present, .User, .NX},
+			nil,
+		)
+	}
+	refsPhys := pmm.ptr_to_phys(raw_data(kernelState.pmm.refs))
+	refsBytes := pmm.addr_round_up_to_page(u64(len(kernelState.pmm.refs)) * size_of(u32))
+	assert(refsPhys % shared.PAGE_SIZE == 0)
+	assert(userschedule.REFS_ADDR + refsBytes <= userschedule.CPU_INFO_ADDR)
+	for offset := u64(0); offset < refsBytes; offset += shared.PAGE_SIZE {
+		pmm.map_page(
+			&kernelState.pmm,
+			pmm.kernelPML4,
+			refsPhys + offset,
+			userschedule.REFS_ADDR + offset,
+			._4KB,
+			{.Present, .User, .NX},
+			nil,
 		)
 	}
 }

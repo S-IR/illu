@@ -13,8 +13,10 @@ PageFlag :: enum u64 {
 	PWT     = 3,
 	PCD     = 4,
 	PS      = 7,
-	Global  = 8,
-	NX      = 63,
+	Global       = 8,
+	KernelObject = 9,
+	ObjectHead   = 10,
+	NX           = 63,
 }
 PageFlags :: bit_set[PageFlag;u64]
 #assert(size_of(PageFlags) == size_of(u64))

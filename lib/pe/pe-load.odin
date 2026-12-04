@@ -21,9 +21,12 @@ pe_load_into_memory :: proc(
 	imagePages := imageBytes / shared.PAGE_SIZE
 
 	mmapRegions := [1]syscalls.MMapRegion{{pageSize = ._4KB, count = imagePages, flags = {.Present, .Write}}}
-	base, mmapErr := syscalls.syscall_mmap_userspace(mmapRegions[:])
-	if mmapErr != .None || base == nil do return 0, false
-	defer if !ok do syscalls.mem_free_userspace(actualBase)
+	base, allocErr := syscalls.mem_alloc_userspace(mmapRegions[:])
+	if allocErr != .None do return 0, false
+	defer if !ok {
+		freeErr := syscalls.mem_free_userspace(u64(uintptr(base)), imageBytes)
+		assert(freeErr == .None)
+	}
 
 	actualBase = u64(uintptr(base))
 	delta := actualBase - image.imageBase
@@ -78,26 +81,21 @@ pe_run :: proc(
 ) {
 	if entryRva == 0 do return handle, .NoEntryPoint
 
-	authorityPtr: rawptr
+	authority: u64
 	for region in bc.image.regions {
 		if .Write in region.flags {
-			authorityPtr = rawptr(uintptr(region.logical))
+			authority = region.logical
 			break
 		}
 	}
-	if authorityPtr == nil do return handle, .DomainCreateFailed
-
+	if authority == 0 do return handle, .DomainCreateFailed
+	assert(authority % shared.PAGE_SIZE == 0)
 
 	createErr: shared.Error
-	// TODO: mmap one region for the child's resource table and pass it
-	table: []byte
-	handle, createErr = syscalls.syscall_prot_domain_create_userspace(
-		authorityPtr,
-		bc.image.regions[:],
-		table,
-	)
+	handle, createErr = syscalls.syscall_prot_domain_create_userspace(authority)
 	if createErr != .None do return -1, .DomainCreateFailed
 	defer if err != .None do syscalls.syscall_prot_domain_destroy_userspace(handle)
+	if syscalls.syscall_prot_domain_edit_userspace(handle, bc.image.regions[:], .Share) != .None do return handle, .DomainCreateFailed
 
 	ntdll, ntdllFound := get("ntdll.dll")
 	if !ntdllFound do return handle, .ResumeEntryNotFound
@@ -105,8 +103,11 @@ pe_run :: proc(
 	if !resumeFound do return handle, .ResumeEntryNotFound
 	resumeEntry := ntdll.base + u64(resumeRva)
 
-	parentCopies := make([dynamic]u64, context.temp_allocator)
-	defer for copyBase in parentCopies do syscalls.mem_free_userspace(copyBase)
+	parentCopies := make([dynamic]syscalls.MemRegion, context.temp_allocator)
+	defer for copy in parentCopies {
+		freeErr := syscalls.mem_free_userspace(copy.logical, copy.size)
+		assert(freeErr == .None)
+	}
 
 	mmapRegions := [4]syscalls.MMapRegion {
 		{pageSize = ._4KB, count = 1, flags = {.Present}},
@@ -114,11 +115,10 @@ pe_run :: proc(
 		{pageSize = ._4KB, count = 1, flags = {.Present, .Write, .NX}},
 		{pageSize = ._4KB, count = 1, flags = {.Present, .Write, .NX}},
 	}
-	base, mmapErr := syscalls.syscall_mmap_userspace(mmapRegions[:])
-	if mmapErr != .None || base == nil do return handle, .StackAllocFailed
-	for _, i in mmapRegions {
-		append(&parentCopies, u64(uintptr(base)) + syscalls.descriptor_offset(mmapRegions[:], i))
-	}
+	base, allocErr := syscalls.mem_alloc_userspace(mmapRegions[:])
+	if allocErr != .None do return handle, .StackAllocFailed
+	baseBytes, _ := syscalls.regions_layout(mmapRegions[:])
+	append(&parentCopies, syscalls.MemRegion{logical = u64(uintptr(base)), size = baseBytes})
 
 	guardAddr := u64(uintptr(base))
 	stackAddr := guardAddr + syscalls.descriptor_offset(mmapRegions[:], 1)
@@ -135,24 +135,24 @@ pe_run :: proc(
 			logical = stackAddr,
 			size = PE_STACK_SIZE,
 			pageSize = ._4KB,
-			flags = {.Present, .User, .Write, .NX},
+			flags = {.Present, .Write, .NX},
 		},
 		{
 			phys = tebLogical,
 			logical = tebLogical,
 			size = shared.PAGE_SIZE,
 			pageSize = ._4KB,
-			flags = {.Present, .User, .Write, .NX},
+			flags = {.Present, .Write, .NX},
 		},
 		{
 			phys = saveAreaAddr,
 			logical = saveAreaAddr,
 			size = shared.PAGE_SIZE,
 			pageSize = ._4KB,
-			flags = {.Present, .User, .Write, .NX},
+			flags = {.Present, .Write, .NX},
 		},
 	}
-	editErr := syscalls.syscall_prot_domain_edit_userspace(handle, memRegions[:], .Add)
+	editErr := syscalls.syscall_prot_domain_edit_userspace(handle, memRegions[:], .Share)
 	if editErr != .None do return handle, .StackGrantFailed
 
 
@@ -190,12 +190,10 @@ pe_run :: proc(
 		}
 
 		if len(privateRegions) > 0 {
-			privBase, privErr := syscalls.syscall_mmap_userspace(privateRegions[:])
-			if privErr != .None || privBase == nil do return handle, .ImportGrantFailed
-			for _, i in privateRegions {
-				offset := syscalls.descriptor_offset(privateRegions[:], i)
-				append(&parentCopies, u64(uintptr(privBase)) + offset)
-			}
+			privBase, privErr := syscalls.mem_alloc_userspace(privateRegions[:])
+			if privErr != .None do return handle, .ImportGrantFailed
+			privBytes, _ := syscalls.regions_layout(privateRegions[:])
+			append(&parentCopies, syscalls.MemRegion{logical = u64(uintptr(privBase)), size = privBytes})
 
 			idx := 0
 			for region in dep.image.regions {
@@ -210,7 +208,7 @@ pe_run :: proc(
 				idx += 1
 			}
 		}
-		importEditErr := syscalls.syscall_prot_domain_edit_userspace(handle, grantRegions[:], .Add)
+		importEditErr := syscalls.syscall_prot_domain_edit_userspace(handle, grantRegions[:], .Share)
 		if importEditErr != .None do return handle, .ImportGrantFailed
 
 

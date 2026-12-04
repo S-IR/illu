@@ -123,18 +123,18 @@ contract_rules :: proc(nsid, lbaSize: u32, lo, hi: u64) -> (c: ContractRules) {
 }
 ring_desc :: proc(
 	info: QueueInfo,
-	authorityPtr: u64,
-	authoritySize: u64,
+	authority: u64,
+	authorityPages: u64,
 	rules: []syscalls.ContractRule,
 	pinsPerEntry: u64,
 ) -> syscalls.RingDesc {
-	assert(authorityPtr != 0)
-	assert(authoritySize >= 1 && authoritySize < u64(info.depth))
+	assert(authority != 0 && authority % shared.PAGE_SIZE == 0)
+	assert(authorityPages >= 1 && authorityPages < u64(info.depth))
 	assert(len(rules) > 0)
 	cq := u64(uintptr(info.cq))
 
 	return {
-		authorityPtr = authorityPtr,
+		authority = authority,
 		sq = {
 			phys = u64(uintptr(info.sq)),
 			entrySize = size_of(Command),
@@ -152,7 +152,7 @@ ring_desc :: proc(
 			phaseBit = 0,
 			statusOffset = u64(NVME_PHASE_OFFSET),
 		},
-		authoritySize = authoritySize,
+		authorityPages = authorityPages,
 		rulesPtr = u64(uintptr(raw_data(rules))),
 		rulesCount = u64(len(rules)),
 		pinsPerEntry = pinsPerEntry,

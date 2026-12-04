@@ -170,13 +170,12 @@ queue_pair_create :: proc(device: ^Device, msixRow: u16) -> (info: QueueInfo, er
 		{pageSize = ._4KB, count = sqPages, flags = {.Present, .Write, .NX}},
 		{pageSize = ._4KB, count = cqPages, flags = {.Present, .Write, .NX}},
 	}
-	base, mmapErr := syscalls.syscall_mmap_userspace(regions[:])
-	if mmapErr != .None do return {}, mmapErr
+	base := syscalls.mem_alloc_userspace(regions[:]) or_return
 	sq := u64(uintptr(base))
 	cq := sq + syscalls.descriptor_offset(regions[:], 1)
 	defer if err != .None {
-		sqFreeErr := syscalls.mem_free_userspace(sq)
-		cqFreeErr := syscalls.mem_free_userspace(cq)
+		sqFreeErr := syscalls.mem_free_userspace(sq, sqPages * shared.PAGE_SIZE)
+		cqFreeErr := syscalls.mem_free_userspace(cq, cqPages * shared.PAGE_SIZE)
 		assert(sqFreeErr == .None && cqFreeErr == .None)
 	}
 	sizeMinus1 := u16(device.queueDepth - 1)
@@ -260,8 +259,9 @@ queue_pair_destroy :: proc(device: ^Device, info: QueueInfo) -> shared.Error {
 	unmarked := bit_array.set(&device.usedQids, info.qid, false)
 	assert(unmarked)
 
-	syscalls.mem_free_userspace(u64(uintptr(info.sq))) or_return
-	syscalls.mem_free_userspace(u64(uintptr(info.cq))) or_return
+	sqPages, cqPages := queue_pair_pages(device)
+	syscalls.mem_free_userspace(u64(uintptr(info.sq)), sqPages * shared.PAGE_SIZE) or_return
+	syscalls.mem_free_userspace(u64(uintptr(info.cq)), cqPages * shared.PAGE_SIZE) or_return
 	return .None
 }
 

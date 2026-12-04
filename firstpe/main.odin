@@ -44,6 +44,5 @@ _start :: proc "c" () {
 	if freed != 0 do code |= 32
 
 	syscalls.syscall_debug_print_userspace("fpe: heap test code", u64(code))
-	ring_test_client(&ringTestParams)
 	ExitProcess(code)
 }

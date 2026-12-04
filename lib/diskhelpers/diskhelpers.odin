@@ -14,7 +14,7 @@ NvmeRing :: struct {
 	info:    nvme.QueueInfo,
 }
 NvmeRings :: struct {
-	authority: []byte,
+	authority: u64,
 	v:         []NvmeRing,
 }
 

@@ -5,163 +5,159 @@ import "../lib/spinlock"
 import "../lib/syscalls"
 import "../lib/userschedule"
 import "base:intrinsics"
-import "core:container/bit_array"
 import "core:mem"
 import "pmm"
 import "print"
+DOMAIN_MAGIC :: u64(0x4E49_414D_4F44_4B49)
+
 ProtectionDomain :: struct {
-	pml4:          u64,
-	lock:          spinlock.RWLock,
-	tablePhys:     u64,
-	tableUnderlay: ^MemoryUnderlay,
-	grantCpus:     bit_array.Bit_Array,
-	authorityPtr:  ^byte,
-	weightFree:    u64,
-	tlbGen:        u64,
-	pcid:          u32,
+	magic:      u64,
+	pml4:       u64,
+	lock:       spinlock.RWLock,
+	grantCpus:  []u64,
+	authority:  u64,
+	mem:        PhysRange,
+	weightFree: u64,
+	tlbGen:     u64,
+	id:         u64,
+	nextDead:   ^ProtectionDomain,
 }
 
-ProtDomainPool :: struct {
-	rwLock:    spinlock.RWLock,
-	prots:     [dynamic]^ProtectionDomain,
-	freeSlots: [dynamic]int,
+DomainLayout :: struct {
+	bitsOffset, objectPages: u64,
 }
 
-// Caller must hold kernelState.protDomainPool.rwLock before calling this procedure and
-// must keep it held while using the returned domain.
-protdomain_resolve_target_NO_LOCK :: proc(
+domain_layout :: proc(cpuCount: int) -> DomainLayout {
+	assert(cpuCount > 0)
+	l: DomainLayout
+	l.bitsOffset = u64(mem.align_forward_int(size_of(ProtectionDomain), align_of(u64)))
+	bitsEnd := l.bitsOffset + u64((cpuCount + 63) / 64) * size_of(u64)
+	l.objectPages = pmm.pages_needed(bitsEnd)
+	return l
+}
+
+domain_pages :: proc(cpuCount: int) -> u64 {
+	return domain_layout(cpuCount).objectPages + 1 + pmm.kernel_image_table_pages()
+}
+
+cpu_bit_get :: proc "contextless" (bits: []u64, idx: int) -> bool {
+	return bits[idx / 64] & (u64(1) << u64(idx % 64)) != 0
+}
+
+cpu_bit_put :: proc "contextless" (bits: []u64, idx: int, value: bool) -> (old: bool) {
+	old = cpu_bit_get(bits, idx)
+	mask := u64(1) << u64(idx % 64)
+	bits[idx / 64] = bits[idx / 64] | mask if value else bits[idx / 64] & ~mask
+	return old
+}
+
+protdomain_resolve_target :: proc(
 	handle: int,
 	caller: ^ProtectionDomain,
 ) -> (
 	target: ^ProtectionDomain,
+	pinned: bool,
 	err: shared.Error,
 ) {
 	assert(caller != nil)
-
-	if handle == max(int) do return caller, .None
-	if handle < 0 || handle >= len(kernelState.protDomainPool.prots) do return nil, .InvalidHandle
-	target = kernelState.protDomainPool.prots[handle]
-	if target == nil do return nil, .InvalidHandle
-	assert(target.authorityPtr != nil)
+	if handle == max(int) do return caller, false, .None
+	if handle < 0 do return nil, false, .InvalidHandle
 
 	domain_read_lock(caller)
-	if !user_range_accessible_NO_LOCK(
-		caller,
-		u64(uintptr(target.authorityPtr)),
-		size_of(target.authorityPtr^),
-		true,
-	) {
-		return nil, .NoPermission
-	}
-
-	return target, .None
+	object, ok := kernel_object_NO_LOCK(caller, u64(handle), size_of(ProtectionDomain))
+	if !ok do return nil, false, .InvalidHandle
+	target = (^ProtectionDomain)(object)
+	if intrinsics.atomic_load(&target.magic) != DOMAIN_MAGIC do return nil, false, .InvalidHandle
+	if !range_held_NO_LOCK(caller, target.authority, shared.PAGE_SIZE, {.Write}) do return nil, false, .NoPermission
+	assert(target.mem.phys == u64(handle))
+	object_pin_NO_LOCK(target.mem.phys)
+	return target, true, .None
 }
 
-protdomain_new :: proc(authorityPtr: ^byte) -> (pd: ^ProtectionDomain, err: mem.Allocator_Error) {
-	assert(len(kernelState.cpus) > 0)
-	assert(authorityPtr != nil)
-
-	newPD := new(ProtectionDomain) or_return
-	defer if err != nil do free(newPD)
-
-	newPD.authorityPtr = authorityPtr
-
-	newPD.pml4 = pmm.alloc_zeroed(&kernelState.pmm, shared.PAGE_SIZE)
-	if newPD.pml4 == 0 do return nil, .Out_Of_Memory
-	defer if err != nil do pmm.pml4_destroy(&kernelState.pmm, newPD.pml4)
-
-	newPD.weightFree = userschedule.SCHED_WEIGHT_TOTAL
-	if !bit_array.init(&newPD.grantCpus, len(kernelState.cpus)) do return nil, .Out_Of_Memory
-
-	pmm.map_kernel_image(&kernelState.pmm, newPD.pml4)
-	pmm.pml4_share_kernel_half(newPD.pml4, entryRegionOnly = cpuMeltdownVulnerable)
-	cpu_info_map(newPD.pml4)
-	newPD.pcid = pcid_alloc()
-	newPD.tlbGen = tlb_gen_next()
-	return newPD, nil
+domain_unpin :: proc(target: ^ProtectionDomain) {
+	dead: ^ProtectionDomain
+	object_view_release(target.mem.phys, &dead)
+	dead_domains_free(&dead)
 }
 
-protdomain_publish :: proc(pd: ^ProtectionDomain) -> (idx: int, err: mem.Allocator_Error) {
-	assert(pd != nil)
-	poolGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.protDomainPool),
-		mem.slice_to_bytes(kernelState.protDomainPool.prots[:]),
-		mem.slice_to_bytes(kernelState.protDomainPool.freeSlots[:]),
-	}
-	spinlock.rw_write_lock(&kernelState.protDomainPool.rwLock, poolGuards)
-	defer spinlock.rw_write_unlock(&kernelState.protDomainPool.rwLock, poolGuards)
-
-	if len(kernelState.protDomainPool.freeSlots) > 0 {
-		idx = pop(&kernelState.protDomainPool.freeSlots)
-		assert(idx >= 0 && idx < len(kernelState.protDomainPool.prots))
-		assert(kernelState.protDomainPool.prots[idx] == nil)
-		kernelState.protDomainPool.prots[idx] = pd
-		return idx, nil
-	}
-	append(&kernelState.protDomainPool.prots, pd) or_return
-	return len(kernelState.protDomainPool.prots) - 1, nil
+domain_live_NO_LOCK :: proc "contextless" (d: ^ProtectionDomain) -> bool {
+	return intrinsics.atomic_load(&d.magic) == DOMAIN_MAGIC
 }
 
-protdomain_destroy :: proc(idx: int, caller: ^ProtectionDomain) -> shared.Error {
-	pd: ^ProtectionDomain
-	{
-		poolGuards := [][]u8 {
-			mem.ptr_to_bytes(&kernelState.protDomainPool),
-			mem.slice_to_bytes(kernelState.protDomainPool.prots[:]),
-			mem.slice_to_bytes(kernelState.protDomainPool.freeSlots[:]),
-		}
-		spinlock.rw_write_lock(&kernelState.protDomainPool.rwLock, poolGuards)
-		defer spinlock.rw_write_unlock(&kernelState.protDomainPool.rwLock, poolGuards)
-		pd = protdomain_resolve_target_NO_LOCK(idx, caller) or_return
-		if pd == caller do return .NoPermission
-		assert(kernelState.protDomainPool.prots[idx] == pd)
-		kernelState.protDomainPool.prots[idx] = nil
-		append(&kernelState.protDomainPool.freeSlots, idx)
+protdomain_build :: proc(memPhys, memSize, authority: u64) -> ^ProtectionDomain {
+	assert(memPhys % shared.PAGE_SIZE == 0 && authority % shared.PAGE_SIZE == 0)
+	assert(memSize == CpuInfos.domainPages * shared.PAGE_SIZE)
+	cpuCount := len(kernelState.cpus)
+	layout := domain_layout(cpuCount)
+	pml4 := memPhys + layout.objectPages * shared.PAGE_SIZE
+	tables := pmm.TablePages{next = pml4 + shared.PAGE_SIZE, end = memPhys + memSize}
+	pmm.map_kernel_image(&kernelState.pmm, pml4, &tables)
+	assert(tables.next == tables.end)
+	pmm.pml4_share_kernel_half(pml4, entryRegionOnly = cpuMeltdownVulnerable)
+
+	base := uintptr(pmm.phys_to_ptr(memPhys))
+	pd := (^ProtectionDomain)(rawptr(base))
+	pd^ = {
+		pml4       = pml4,
+		grantCpus  = ([^]u64)(rawptr(base + uintptr(layout.bitsOffset)))[:(cpuCount + 63) / 64],
+		authority  = authority,
+		mem        = {memPhys, memSize},
+		weightFree = userschedule.SCHED_WEIGHT_TOTAL,
+		tlbGen     = tlb_gen_next(),
+		id         = tlb_gen_next(),
 	}
-	protdomain_free(pd)
+	intrinsics.atomic_store(&pd.magic, DOMAIN_MAGIC)
+	return pd
+}
+
+protdomain_destroy :: proc(handle: int, caller: ^ProtectionDomain) -> shared.Error {
+	pd, pinned := protdomain_resolve_target(handle, caller) or_return
+	dead: ^ProtectionDomain
+	defer {
+		if pinned do object_view_release(pd.mem.phys, &dead)
+		dead_domains_free(&dead)
+	}
+	if pd == caller do return .NoPermission
+	if !domain_kill(pd) do return .InvalidHandle
+	dead_push(&dead, pd)
 	return .None
 }
 
-protdomain_free :: proc(pd: ^ProtectionDomain) {
+protdomain_free :: proc(pd: ^ProtectionDomain, dead: ^^ProtectionDomain) {
 	assert(pd != nil)
 	assert(pd.pml4 != 0)
+	assert(pd.mem.size > 0)
+	assert(intrinsics.atomic_load(&pd.magic) == 0)
 	grant_kill_all(pd)
 	ring_domain_orphan(pd)
-	pmm.pml4_destroy(&kernelState.pmm, pd.pml4)
-	if pd.pcid != 0 do pcid_free(pd.pcid)
-	for resource in domain_resources(pd) {
-		memory_underlay_release(resource.underlay)
-		contract_rules_free(resource.contract)
-	}
-	// TODO: release pd.tableUnderlay
-	bit_array.destroy(&pd.grantCpus)
-	free(pd)
+	domain_memory_release(pd, dead)
+	kernel_release(pd.mem)
 }
 
-domain_guards :: proc "contextless" (d: ^ProtectionDomain) -> [3][]byte {
-	return {mem.ptr_to_bytes(d), mem.slice_to_bytes(d.grantCpus.bits[:]), resource_table_bytes(d)}
+domain_guards :: proc "contextless" (d: ^ProtectionDomain) -> [2][]byte {
+	return {mem.ptr_to_bytes(d), mem.slice_to_bytes(d.grantCpus)}
 }
 
 @(deferred_out = domain_read_unlock)
-domain_read_lock :: proc "contextless" (d: ^ProtectionDomain) -> (^ProtectionDomain, [3][]byte) {
+domain_read_lock :: proc "contextless" (d: ^ProtectionDomain) -> (^ProtectionDomain, [2][]byte) {
 	guards := domain_guards(d)
 	spinlock.rw_read_lock(&d.lock, guards[:])
 	return d, guards
 }
 
-domain_read_unlock :: proc "contextless" (d: ^ProtectionDomain, g: [3][]byte) {
+domain_read_unlock :: proc "contextless" (d: ^ProtectionDomain, g: [2][]byte) {
 	guards := g
 	spinlock.rw_read_unlock(&d.lock, guards[:])
 }
 
 @(deferred_out = domain_write_unlock)
-domain_write_lock :: proc "contextless" (d: ^ProtectionDomain) -> (^ProtectionDomain, [3][]byte) {
+domain_write_lock :: proc "contextless" (d: ^ProtectionDomain) -> (^ProtectionDomain, [2][]byte) {
 	guards := domain_guards(d)
 	spinlock.rw_write_lock(&d.lock, guards[:])
 	return d, guards
 }
 
-domain_write_unlock :: proc "contextless" (d: ^ProtectionDomain, g: [3][]byte) {
+domain_write_unlock :: proc "contextless" (d: ^ProtectionDomain, g: [2][]byte) {
 	guards := g
 	spinlock.rw_write_unlock(&d.lock, guards[:])
 }
@@ -247,49 +243,35 @@ tlb_sync :: proc "contextless" (cpu: ^CpuState) {
 domain_cr3 :: proc "contextless" (cpu: ^CpuState, domain: ^ProtectionDomain) -> u64 {
 	gen := intrinsics.atomic_load(&domain.tlbGen)
 	intrinsics.atomic_store(&cpu.tlbAckGen, gen)
-	if !cpuHasPCID || domain.pcid == 0 do return domain.pml4
-	cr3 := domain.pml4 | u64(domain.pcid)
-	if cpu.pcidSeenGen[domain.pcid] == gen do return cr3 | PCID_NOFLUSH_BIT
-	cpu.pcidSeenGen[domain.pcid] = gen
+	if !cpuHasPCID do return domain.pml4
+	idx, found := pcid_slot_find(cpu, domain.id)
+	slot := &cpu.pcidSlots[idx]
+	cpu.pcidClock += 1
+	slot.lastUse = cpu.pcidClock
+	cr3 := domain.pml4 | u64(FIRST_USER_PCID + u32(idx))
+	if found && slot.seenGen == gen do return cr3 | PCID_NOFLUSH_BIT
+	slot.domainId = domain.id
+	slot.seenGen = gen
 	return cr3
 }
 
 
 KERNEL_PCID :: u32(1)
-PCID_MAX :: u32(4096)
+FIRST_USER_PCID :: KERNEL_PCID + 1
+PCID_SLOTS :: 8
+#assert(FIRST_USER_PCID + PCID_SLOTS <= 4096)
 
-PcidAllocator :: struct {
-	lock: spinlock.Spinlock,
-	next: u32,
-	free: [dynamic]u32,
+PcidSlot :: struct {
+	domainId, seenGen, lastUse: u64,
 }
 
-pcid_alloc :: proc() -> u32 {
-	if !cpuHasPCID do return 0
-	pcidGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.pcidAllocator),
-		mem.slice_to_bytes(kernelState.pcidAllocator.free[:]),
+pcid_slot_find :: proc "contextless" (cpu: ^CpuState, domainId: u64) -> (idx: int, found: bool) {
+	print.kassert(domainId != 0)
+	for slot, i in cpu.pcidSlots {
+		if slot.domainId == domainId do return i, true
+		if slot.lastUse < cpu.pcidSlots[idx].lastUse do idx = i
 	}
-	spinlock.lock(&kernelState.pcidAllocator.lock, pcidGuards)
-	defer spinlock.unlock(&kernelState.pcidAllocator.lock, pcidGuards)
-	if len(kernelState.pcidAllocator.free) > 0 do return pop(&kernelState.pcidAllocator.free)
-	if kernelState.pcidAllocator.next >= PCID_MAX do return 0
-	pcid := kernelState.pcidAllocator.next
-	kernelState.pcidAllocator.next += 1
-	return pcid
-}
-
-
-pcid_free :: proc(pcid: u32) {
-	if !cpuHasPCID do return
-	if pcid == 0 do return
-	pcidGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.pcidAllocator),
-		mem.slice_to_bytes(kernelState.pcidAllocator.free[:]),
-	}
-	spinlock.lock(&kernelState.pcidAllocator.lock, pcidGuards)
-	defer spinlock.unlock(&kernelState.pcidAllocator.lock, pcidGuards)
-	append(&kernelState.pcidAllocator.free, pcid)
+	return idx, false
 }
 
 PCID_NOFLUSH_BIT :: u64(1) << 63
@@ -301,196 +283,73 @@ kernel_switch_cr3 :: proc "contextless" () {
 	print.kassert(kernelCr3Value != 0)
 	ah.write_cr3(kernelCr3Value)
 }
-syscall_prot_domain_create :: proc(
-	authorityPtr: ^byte,
-	regionsPtr, count, tablePhys, tableSize: u64,
-) -> (
-	handle: int,
-	err: shared.Error,
-) {
-	callerDomain := gs_read_cpustate().currentGrant.domain
-	assert(callerDomain != nil)
-	if authorityPtr == nil do return 0, .NoPermission
+syscall_prot_domain_create :: proc(authority, memPhys, memSize: u64) -> (handle: int, err: shared.Error) {
+	caller := gs_read_cpustate().currentGrant.domain
+	assert(caller != nil)
+	if authority % shared.PAGE_SIZE != 0 do return 0, .NoPermission
+	if memSize != CpuInfos.domainPages * shared.PAGE_SIZE do return 0, .InvalidSize
 
-	if count == 0 || count > syscalls.MAX_REGIONS_PER_CALL do return 0, .InvalidRegionCount
-	regionsBuf: [syscalls.MAX_REGIONS_PER_CALL]syscalls.MemRegion
-	regions := regionsBuf[:count]
-	if !user_copy_in(callerDomain, regions, regionsPtr) do return 0, .InvalidRegionCount
-	for &r in regions {
-		if .Present in r.flags do r.flags += {.User}
-	}
-	{
-		domain_read_lock(callerDomain)
-		if !user_range_accessible_NO_LOCK(callerDomain, u64(uintptr(authorityPtr)), 1, true) do return 0, .NoPermission
-	}
+	domain_write_lock(caller)
+	if !range_held_NO_LOCK(caller, authority, shared.PAGE_SIZE, {.Write}) do return 0, .NoPermission
+	kernel_take_check_NO_LOCK(caller, memPhys, memSize) or_return
 
-	pd, allocErr := protdomain_new(authorityPtr)
-	if allocErr != nil do return 0, .OutOfMemory
-	defer if err != .None do protdomain_free(pd)
-
-	{
-		domains_write_lock(callerDomain, pd)
-		defer domains_write_unlock(callerDomain, pd)
-
-		// TODO: resource_supply_NO_LOCK(callerDomain, tablePhys, tableSize), capacity >= len(regions) else .TableFull, init header, set pd.tablePhys + pd.tableUnderlay
-
-		for r, i in regions {
-			if !mem_region_valid(r) do return 0, .InvalidRegion
-			if .Present in r.flags {
-				if !region_mappable(pd.pml4, r) do return 0, .InvalidRegion
-			}
-			for other in regions[i + 1:] {
-				if resource_ranges_overlap(r.phys, r.size, other.phys, other.size) do return 0, .InvalidRegion
-				if .Present in r.flags && .Present in other.flags {
-					if resource_ranges_overlap(r.logical, r.size, other.logical, other.size) do return 0, .InvalidRegion
-				}
-			}
-			ownerIdx, owned := resource_find_containing(domain_resources(callerDomain), r.phys)
-			if !owned do return 0, .NotOwned
-			owner := domain_resources(callerDomain)[ownerIdx]
-			if resource_contracted(owner) do return 0, .NotOwned
-			if r.phys + r.size > owner.phys + owner.size do return 0, .NotOwned
-			if !region_flags_grantable(r.flags, owner.flags) do return 0, .NotOwned
-		}
-
-		detached: [dynamic]u64
-		defer detached_tables_free(&detached)
-		for r in regions {
-			ownerIdx, owned := resource_find_containing(domain_resources(callerDomain), r.phys)
-			assert(owned)
-			owner := domain_resources(callerDomain)[ownerIdx]
-			granted := resource_granted(owner, r)
-			_, insertErr := resource_insert(pd, granted)
-			assert(insertErr == .None)
-			memory_underlay_increment(owner.underlay)
-			if .Present in granted.flags {
-				resource_map(pd.pml4, granted, &detached)
-			}
-		}
-	}
-
-	pdIdx, publishErr := protdomain_publish(pd)
-	if publishErr != nil do return 0, .OutOfMemory
-	return pdIdx, .None
+	zero_phys(memPhys, memSize)
+	protdomain_build(memPhys, memSize, authority)
+	kernel_take_NO_LOCK(caller, memPhys, memSize, true)
+	return int(memPhys), .None
 }
-
 
 syscall_prot_domain_edit :: proc(
 	handle: int,
 	regionsPtr, count, opRaw: u64,
 ) -> (
+	info: u64,
 	err: shared.Error,
 ) {
-	callerDomain := gs_read_cpustate().currentGrant.domain
-	assert(callerDomain != nil)
+	caller := gs_read_cpustate().currentGrant.domain
+	assert(caller != nil)
 
-	if opRaw != u64(syscalls.MemRegionOp.Add) && opRaw != u64(syscalls.MemRegionOp.Delete) {
-		return .InvalidOp
-	}
+	if opRaw > u64(max(syscalls.MemRegionOp)) do return 0, .InvalidOp
 	op := syscalls.MemRegionOp(opRaw)
 
-	if count == 0 || count > syscalls.MAX_REGIONS_PER_CALL do return .InvalidRegionCount
+	if count == 0 || count > syscalls.MAX_REGIONS_PER_CALL do return 0, .InvalidRegionCount
 	regionsBuf: [syscalls.MAX_REGIONS_PER_CALL]syscalls.MemRegion
 	regions := regionsBuf[:count]
-	if !user_copy_in(callerDomain, regions, regionsPtr) do return .InvalidRegionCount
-	for &r in regions {
-		if .Present in r.flags do r.flags += {.User}
-	}
+	if !user_copy_in(caller, regions, regionsPtr) do return 0, .InvalidRegionCount
 
-	released: [syscalls.MAX_REGIONS_PER_CALL]^MemoryUnderlay
+	released: [syscalls.MAX_REGIONS_PER_CALL]ReleasedRange
 	releasedCount := 0
-	target: ^ProtectionDomain
 	tlbGen: u64
-	detached: [dynamic]u64
+	target, pinned := protdomain_resolve_target(handle, caller) or_return
 	defer {
 		if tlbGen != 0 do tlb_shootdown(target, tlbGen)
-		for underlay in released[:releasedCount] do memory_underlay_release(underlay)
-		detached_tables_free(&detached)
-	}
-
-	poolGuards := [][]u8 {
-		mem.ptr_to_bytes(&kernelState.protDomainPool),
-		mem.slice_to_bytes(kernelState.protDomainPool.prots[:]),
-		mem.slice_to_bytes(kernelState.protDomainPool.freeSlots[:]),
-	}
-	spinlock.rw_read_lock(&kernelState.protDomainPool.rwLock, poolGuards)
-	defer spinlock.rw_read_unlock(&kernelState.protDomainPool.rwLock, poolGuards)
-	target = protdomain_resolve_target_NO_LOCK(handle, callerDomain) or_return
-
-	domains_write_lock(callerDomain, target)
-	defer domains_write_unlock(callerDomain, target)
-
-	for r, i in regions {
-		for j in i + 1 ..< len(regions) {
-			other := regions[j]
-			if r.phys == other.phys do return .InvalidRegion
-			if op == .Add {
-				if resource_ranges_overlap(r.phys, r.size, other.phys, other.size) do return .InvalidRegion
-				if .Present in r.flags && .Present in other.flags {
-					if resource_ranges_overlap(r.logical, r.size, other.logical, other.size) do return .InvalidRegion
-				}
+		dead: ^ProtectionDomain
+		for r in released[:releasedCount] {
+			if r.head {
+				object_view_release(r.phys, &dead)
+			} else {
+				pmm.refs_release(&kernelState.pmm, r.phys, r.size)
 			}
-
 		}
-
-		switch op {
-		case .Add:
-			if !mem_region_valid(r) do return .InvalidRegion
-			if .Present in r.flags {
-				if !region_mappable(target.pml4, r) do return .InvalidRegion
-			}
-			ownerIdx, found := resource_find_containing(domain_resources(callerDomain), r.phys)
-			if !found do return .NotOwned
-			owner := domain_resources(callerDomain)[ownerIdx]
-			if resource_contracted(owner) do return .NotOwned
-
-			if r.phys + r.size > owner.phys + owner.size do return .NotOwned
-			if !region_flags_grantable(r.flags, owner.flags) do return .NotOwned
-			if resource_overlaps(domain_resources(target), r.phys, r.size) do return .InvalidRegion
-		case .Delete:
-			_, found := resource_find_exact(domain_resources(target), r.phys)
-			if !found do return .NotFound
-		}
-	}
-	if op == .Add {
-		if resource_table_room(target) < u64(len(regions)) do return .TableFull
+		if pinned do object_view_release(target.mem.phys, &dead)
+		dead_domains_free(&dead)
 	}
 
-	for r in regions {
-		switch op {
-		case .Add:
-			ownerIdx, found := resource_find_containing(domain_resources(callerDomain), r.phys)
-			assert(found)
-			owner := domain_resources(callerDomain)[ownerIdx]
-			granted := resource_granted(owner, r)
-			_, insertErr := resource_insert(target, granted)
-			assert(insertErr == .None)
-			memory_underlay_increment(owner.underlay)
-			if .Present in granted.flags {
-				resource_map(target.pml4, granted, &detached)
-				if len(detached) > 0 && tlbGen == 0 do tlbGen = domain_tlb_invalidate(target)
-			}
+	domains_write_lock(caller, target)
+	defer domains_write_unlock(caller, target)
+	if !domain_live_NO_LOCK(target) do return 0, .InvalidHandle
 
-		case .Delete:
-			removed, found := resource_remove(target, r.phys)
-			assert(found)
-			contract_rules_free(removed.contract)
-			released[releasedCount] = removed.underlay
-			releasedCount += 1
-			if .Present not_in removed.flags do continue
-
-			resource_unmap(target.pml4, removed)
-			if tlbGen == 0 do tlbGen = domain_tlb_invalidate(target)
-
-		}
+	switch op {
+	case .Share:
+		return edit_share_NO_LOCK(caller, target, regions)
+	case .Claim:
+		return edit_claim_NO_LOCK(target, regions)
+	case .LinkTable:
+		return edit_link_NO_LOCK(caller, target, regions)
+	case .Delete:
+		releasedCount, tlbGen = edit_delete_NO_LOCK(target, regions, released[:]) or_return
 	}
-
-	return .None
-}
-
-syscall_prot_domain_supply :: proc(handle: int, kindRaw, phys, size: u64) -> (err: shared.Error) {
-	// TODO: kind ResourceTable: resolve target (W on authority), domains_write_lock(caller, target), new capacity >= count, resource_supply_NO_LOCK, copy columns, swap tablePhys + tableUnderlay, release old underlay
-	return
+	return 0, .None
 }
 
 syscall_prot_domain_destroy :: proc(handle: int) -> (err: shared.Error) {

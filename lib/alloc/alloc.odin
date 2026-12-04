@@ -1,5 +1,4 @@
 package alloc
-import "../../kernel/pmm"
 import "../shared"
 import "../spinlock"
 import "base:intrinsics"
@@ -8,6 +7,7 @@ import "core:mem"
 
 HEAP_MAGIC :: u64(0x484541505F424C4B)
 HEAP_FREE_MAGIC :: u64(0x465245455F424C4B)
+HEAP_LARGE_MAGIC :: u64(0x4C41524745424C4B)
 BLOCK_HEADER_SIZE :: uintptr(64)
 MIN_BLOCK_SIZE :: u64(16)
 
@@ -20,7 +20,6 @@ HeapBlock :: struct {
 Heap :: struct {
 	freeList: ^HeapBlock,
 	lock:     spinlock.Spinlock,
-	pmm:      ^pmm.PMM,
 }
 
 heap_allocator :: proc(heap: ^Heap) -> runtime.Allocator {
@@ -76,7 +75,7 @@ insert_free_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 	heap.freeList = block
 }
 new_heap_page :: proc(heap: ^Heap) -> ^HeapBlock {
-	addr := backend_alloc_pages(heap.pmm, 1)
+	addr := backend_alloc_pages(1)
 	if addr == 0 do return nil
 
 	block := (^HeapBlock)(uintptr(addr))
@@ -195,7 +194,7 @@ free_small_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 
 	if current == current.page && current.size == u64(shared.PAGE_SIZE) - u64(BLOCK_HEADER_SIZE) {
 		assert(current.next == nil && current.prev == nil, "heap: reclaimed block still linked")
-		backend_free_pages(heap.pmm, u64(uintptr(current.page)), 1)
+		backend_free_pages(u64(uintptr(current.page)), 1)
 		return
 	}
 
@@ -230,20 +229,37 @@ small_alloc :: proc(heap: ^Heap, size: int, alignment: int, zeroed: bool) -> (ra
 	return p, nil
 }
 
-large_alloc :: proc(heap: ^Heap, size: int, zeroed: bool) -> (rawptr, runtime.Allocator_Error) {
+#assert(size_of(HeapBlock) <= int(BLOCK_HEADER_SIZE))
+
+large_layout :: proc(size, alignment: int) -> (headerBytes, pages: u64) {
 	assert(size > 0)
+	assert(alignment <= int(shared.PAGE_SIZE))
+	headerBytes = u64(BLOCK_HEADER_SIZE) if alignment <= int(BLOCK_HEADER_SIZE) else shared.PAGE_SIZE
+	pages = (headerBytes + u64(size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE
+	return headerBytes, pages
+}
 
-	pages := max(u64(1), (u64(size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
+large_alloc :: proc(heap: ^Heap, size, alignment: int, zeroed: bool) -> (rawptr, runtime.Allocator_Error) {
+	headerBytes, pages := large_layout(size, alignment)
+	base := backend_alloc_pages(pages)
+	if base == 0 do return nil, .Out_Of_Memory
 
-	addr := backend_alloc_pages(heap.pmm, pages)
-
-	if addr == 0 do return nil, .Out_Of_Memory
-
-	p := rawptr(uintptr(addr))
-
+	p := rawptr(uintptr(base + headerBytes))
+	block := block_from_payload(p)
+	block^ = {
+		magic = HEAP_LARGE_MAGIC,
+		size  = pages,
+		page  = (^HeapBlock)(uintptr(base)),
+	}
 	if zeroed do intrinsics.mem_zero(p, size)
-
 	return p, nil
+}
+
+large_fits :: proc(block: ^HeapBlock, p: rawptr, size, alignment: int) -> bool {
+	assert(block.magic == HEAP_LARGE_MAGIC)
+	if uintptr(p) % uintptr(max(alignment, 1)) != 0 do return false
+	_, pages := large_layout(size, alignment)
+	return pages == block.size && uintptr(p) - uintptr(block.page) + uintptr(size) <= uintptr(block.size * shared.PAGE_SIZE)
 }
 
 small_resize_in_place :: proc(heap: ^Heap, old: rawptr, size: u64) -> bool {
@@ -285,22 +301,18 @@ heap_alloc :: proc(heap: ^Heap, size: int, alignment: int, zeroed: bool) -> (raw
 		}
 	}
 
-	return large_alloc(heap, size, zeroed)
+	return large_alloc(heap, size, alignment, zeroed)
 }
 
 heap_free :: proc(heap: ^Heap, p: rawptr, oldSize: int) {
 	if p == nil do return
 
-	if uintptr(p) % uintptr(shared.PAGE_SIZE) == 0 {
-		when KERNEL_BUILD do assert(oldSize > 0, "heap: invalid page allocation size")
-		pages := max(u64(1), (u64(oldSize) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-		backend_free_pages(heap.pmm, u64(uintptr(p)), pages)
-		return
-	}
-
 	block := block_from_payload(p)
 
 	switch block.magic {
+	case HEAP_LARGE_MAGIC:
+		assert(block.page != nil && block.size > 0, "heap: corrupt large header")
+		backend_free_pages(u64(uintptr(block.page)), block.size)
 	case HEAP_MAGIC:
 		heapGuards := [][]u8{mem.ptr_to_bytes(&heap.freeList)}
 		spinlock.lock(&heap.lock, heapGuards)
@@ -313,6 +325,48 @@ heap_free :: proc(heap: ^Heap, p: rawptr, oldSize: int) {
 	}
 }
 
+
+heap_resize :: proc(
+	heap: ^Heap,
+	old: rawptr,
+	oldSize, size, alignment: int,
+	zeroed: bool,
+) -> (
+	[]byte,
+	runtime.Allocator_Error,
+) {
+	if old == nil {
+		p, err := heap_alloc(heap, size, alignment, zeroed)
+		if err != nil do return nil, err
+		return ([^]byte)(p)[:size], nil
+	}
+	if size == 0 {
+		heap_free(heap, old, oldSize)
+		return nil, nil
+	}
+
+	block := block_from_payload(old)
+	switch block.magic {
+	case HEAP_LARGE_MAGIC:
+		if large_fits(block, old, size, alignment) {
+			if zeroed && size > oldSize do intrinsics.mem_zero(rawptr(uintptr(old) + uintptr(oldSize)), size - oldSize)
+			return ([^]byte)(old)[:size], nil
+		}
+	case HEAP_MAGIC:
+		if uintptr(old) % uintptr(max(alignment, 1)) == 0 && small_resize_in_place(heap, old, u64(size)) {
+			if zeroed && size > oldSize do intrinsics.mem_zero(rawptr(uintptr(old) + uintptr(oldSize)), size - oldSize)
+			return ([^]byte)(old)[:size], nil
+		}
+	case:
+		assert(false, "heap: invalid allocation pointer")
+	}
+
+	p, err := heap_alloc(heap, size, alignment, zeroed)
+	if err != nil do return nil, err
+	intrinsics.mem_copy(p, old, min(size, oldSize))
+	heap_free(heap, old, oldSize)
+	return ([^]byte)(p)[:size], nil
+}
 
 heap_proc :: proc(
 	data: rawptr,
@@ -351,72 +405,10 @@ heap_proc :: proc(
 		return nil, nil
 
 	case .Resize:
-		if old == nil {
-			return heap_proc(data, .Alloc, size, alignment, nil, 0, {})
-		}
-
-		if size == 0 {
-			heap_free(heap, old, old_size)
-			return nil, nil
-		}
-
-		if uintptr(old) % uintptr(shared.PAGE_SIZE) == 0 {
-			oldPages := max(u64(1), (u64(old_size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-			newPages := max(u64(1), (u64(size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-			if size >= int(shared.PAGE_SIZE) && oldPages == newPages {
-				return ([^]byte)(old)[:size], nil
-			}
-		} else {
-			if small_resize_in_place(heap, old, u64(size)) {
-				return ([^]byte)(old)[:size], nil
-			}
-		}
-
-		p, err := heap_alloc(heap, size, alignment, true)
-
-		if err != {} {
-			return nil, err
-		}
-
-		intrinsics.mem_copy(p, old, min(size, old_size))
-
-		heap_free(heap, old, old_size)
-
-		return ([^]byte)(p)[:size], nil
+		return heap_resize(heap, old, old_size, size, alignment, true)
 
 	case .Resize_Non_Zeroed:
-		if old == nil {
-			return heap_proc(data, .Alloc_Non_Zeroed, size, alignment, nil, 0, {})
-		}
-
-		if size == 0 {
-			heap_free(heap, old, old_size)
-			return nil, nil
-		}
-
-		if uintptr(old) % uintptr(shared.PAGE_SIZE) == 0 {
-			old_pages := max(u64(1), (u64(old_size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-			new_pages := max(u64(1), (u64(size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-			if size >= int(shared.PAGE_SIZE) && old_pages == new_pages {
-				return ([^]byte)(old)[:size], nil
-			}
-		} else {
-			if small_resize_in_place(heap, old, u64(size)) {
-				return ([^]byte)(old)[:size], nil
-			}
-		}
-
-		p, err := heap_alloc(heap, size, alignment, false)
-
-		if err != {} {
-			return nil, err
-		}
-
-		intrinsics.mem_copy(p, old, min(size, old_size))
-
-		heap_free(heap, old, old_size)
-
-		return ([^]byte)(p)[:size], nil
+		return heap_resize(heap, old, old_size, size, alignment, false)
 
 	case .Query_Features:
 		if s := (^runtime.Allocator_Mode_Set)(old); s != nil {

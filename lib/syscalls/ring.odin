@@ -1,5 +1,10 @@
 package syscalls
 import "../shared"
+import "base:intrinsics"
+
+RING_HEADER_BYTES :: 512
+RING_SLOT_BYTES :: 16
+RING_PIN_BYTES :: 16
 
 RingSq :: struct {
 	phys, entrySize, depth, doorbell, tokenOffset: u64,
@@ -11,13 +16,42 @@ RingCq :: struct {
 }
 
 RingDesc :: struct {
-	authorityPtr:  u64,
-	sq:            RingSq,
-	cq:            RingCq,
-	authoritySize: u64,
-	rulesPtr:      u64,
-	rulesCount:    u64,
-	pinsPerEntry:  u64,
+	authority:      u64,
+	sq:             RingSq,
+	cq:             RingCq,
+	authorityPages: u64,
+	rulesPtr:       u64,
+	rulesCount:     u64,
+	pinsPerEntry:   u64,
+	memPtr:         u64,
+	memSize:        u64,
+}
+
+RingMemLayout :: struct {
+	slots, tokens, pins, rules, bytes: u64,
+}
+
+ring_mem_layout :: proc "contextless" (depth, pinsPerEntry, rulesCount: u64) -> (l: RingMemLayout, ok: bool) {
+	slotBytes, slotOverflow := intrinsics.overflow_mul(depth, RING_SLOT_BYTES)
+	pinCount, pinCountOverflow := intrinsics.overflow_mul(depth, pinsPerEntry)
+	pinBytes, pinOverflow := intrinsics.overflow_mul(pinCount, RING_PIN_BYTES)
+	ruleBytes, ruleOverflow := intrinsics.overflow_mul(rulesCount, size_of(ContractRule))
+	tokenBytes, tokenOverflow := intrinsics.overflow_mul(depth, size_of(u16))
+	if slotOverflow || pinCountOverflow || pinOverflow || ruleOverflow || tokenOverflow do return {}, false
+
+	l.slots = RING_HEADER_BYTES
+	tokensEnd: u64
+	rulesEnd: u64
+	addOverflow: [5]bool
+	l.tokens, addOverflow[0] = intrinsics.overflow_add(l.slots, slotBytes)
+	tokensEnd, addOverflow[1] = intrinsics.overflow_add(l.tokens, tokenBytes + RING_PIN_BYTES - 1)
+	l.pins = tokensEnd / RING_PIN_BYTES * RING_PIN_BYTES
+	l.rules, addOverflow[2] = intrinsics.overflow_add(l.pins, pinBytes)
+	rulesEnd, addOverflow[3] = intrinsics.overflow_add(l.rules, ruleBytes)
+	l.bytes, addOverflow[4] = intrinsics.overflow_add(rulesEnd, shared.PAGE_SIZE - 1)
+	for o in addOverflow do if o do return {}, false
+	l.bytes = l.bytes / shared.PAGE_SIZE * shared.PAGE_SIZE
+	return l, true
 }
 
 RingReapEntry :: struct {
@@ -33,7 +67,16 @@ when !ODIN_TEST && !KERNEL_BUILD {
 		handle: int,
 		err: shared.Error,
 	) {
+		layout, ok := ring_mem_layout(desc.sq.depth, desc.pinsPerEntry, desc.rulesCount)
+		if !ok do return 0, .InvalidRing
+		mem := kernel_pages_alloc_userspace(layout.bytes / shared.PAGE_SIZE) or_return
+		desc.memPtr = mem
+		desc.memSize = layout.bytes
 		rawErr, rawHandle := syscall_ring_create(u64(uintptr(desc)))
+		if shared.Error(rawErr) != .None {
+			freeErr := mem_free_userspace(mem, layout.bytes)
+			assert_contextless(freeErr == .None)
+		}
 		return rawHandle, shared.Error(rawErr)
 	}
 
@@ -81,6 +124,10 @@ when !ODIN_TEST && !KERNEL_BUILD {
 	}
 
 	syscall_ring_destroy_userspace :: proc "contextless" (handle: int) -> shared.Error {
-		return shared.Error(syscall_ring_destroy(handle))
+		rawErr, memBytes := syscall_ring_destroy(handle)
+		if shared.Error(rawErr) != .None do return shared.Error(rawErr)
+		viewErr := mem_free_userspace(u64(handle), memBytes)
+		assert_contextless(viewErr == .None)
+		return .None
 	}
 }
