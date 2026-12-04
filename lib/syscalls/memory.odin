@@ -49,11 +49,12 @@ when !ODIN_TEST && !KERNEL_BUILD {
 		from := u64(len(refs)) / u64(info.cpuCount) * u64(cpu_current_index())
 
 		claims: [MAX_REGIONS_PER_CALL]MemRegion
-		for start in ([2]u64{from, 0}) {
+		for start, pass in ([2]u64{from, 0}) {
+			if pass == 1 && from == 0 do break
 			at := start
 			for {
 				page, found := ram_find(refs, at, pages, alignPages)
-				if !found || (start == 0 && page >= from) do break
+				if !found || (pass == 1 && page >= from) do break
 				base := page * shared.PAGE_SIZE
 				for r, i in regions {
 					regionBase := base + descriptor_offset(regions, i)

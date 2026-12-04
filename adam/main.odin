@@ -150,6 +150,7 @@ adam_start :: proc "contextless" (pcies: []pci.Device) -> ! {
 		}
 	}
 	free_all(context.temp_allocator)
+	adamLogPrinted = adam_log_dump(&adamLog, adamLogPrinted)
 	alive_loop()
 }
 

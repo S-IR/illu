@@ -42,3 +42,4 @@ I do decisions about where to go. you only implement or help me implement. if yo
 
 Never recommend least-work-now options that cost perf or break design long term
 THIS CONTEXT IN THIS FILE IS RELALY IMPORTANT ALWAYS FOLLOW IT TO THE TEETH
+during debugging, do prints if not sure what causes it. always lean on prints to clarify rather than speculate.

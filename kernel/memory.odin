@@ -285,7 +285,8 @@ edit_share_NO_LOCK :: proc "contextless" (
 	if !regions_disjoint(regions, .Share) do return 0, .InvalidRegion
 	for r in regions {
 		if !share_source_held_NO_LOCK(caller, r) do return 0, .NotOwned
-		slots_free_NO_LOCK(target, r.logical, r.size, pmm.page_size_level(r.pageSize)) or_return
+		info, err = slots_free_NO_LOCK(target, r.logical, r.size, pmm.page_size_level(r.pageSize))
+		if err != .None do return info, err
 	}
 	for r in regions {
 		entries_write_NO_LOCK(target, r)
@@ -308,7 +309,10 @@ edit_claim_NO_LOCK :: proc "contextless" (
 ) {
 	for r in regions do if !claim_region_valid(r) do return 0, .InvalidRegion
 	if !regions_disjoint(regions, .Claim) do return 0, .InvalidRegion
-	for r in regions do slots_free_NO_LOCK(target, r.logical, r.size, pmm.page_size_level(r.pageSize)) or_return
+	for r in regions {
+		info, err = slots_free_NO_LOCK(target, r.logical, r.size, pmm.page_size_level(r.pageSize))
+		if err != .None do return info, err
+	}
 	for r, i in regions {
 		if pmm.refs_claim(&kernelState.pmm, r.phys, r.size) do continue
 		for taken in regions[:i] do pmm.refs_release(&kernelState.pmm, taken.phys, taken.size)
