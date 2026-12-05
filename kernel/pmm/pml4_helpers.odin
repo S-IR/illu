@@ -9,12 +9,12 @@ pml4_destroy :: proc(p: ^PMM, pml4Phys: u64) {
 	assert(pml4Phys != kernelPML4, "pml4_destroy: attempted kernel PML4 free")
 
 	pml4 := ([^]u64)(phys_to_ptr(pml4Phys))
-	for entry in pml4[:KERNEL_HALF_FIRST_PML4_INDEX] {
+	for entry in pml4[:SHARED_PML4_INDEX] {
 		if .Present not_in transmute(lmem.PageFlags)entry do continue
 		assert(.PS not_in transmute(lmem.PageFlags)entry, "pml4_destroy: invalid PML4 large page")
 		destroy_table(p, entry, 3)
 	}
-	pfree(p, pml4Phys, shared.PAGE_SIZE)
+	free_pages(p, pml4Phys, shared.PAGE_SIZE)
 }
 
 @(private)
@@ -29,5 +29,5 @@ destroy_table :: proc(p: ^PMM, entry: u64, level: int) {
 			if .Present in flags && .PS not_in flags do destroy_table(p, child, level - 1)
 		}
 	}
-	pfree(p, tablePhys, shared.PAGE_SIZE)
+	free_pages(p, tablePhys, shared.PAGE_SIZE)
 }

@@ -4,21 +4,12 @@ import "../lib/shared"
 import "core:mem"
 import "print"
 
-when !ODIN_TEST {
-	@(default_calling_convention = "c")
-	foreign _ {
-		trampoline_start :: proc() ---
-		trampoline_end :: proc() ---
-	}
-	foreign _ {
-		patch_cr3: u64
-		patch_stack: u64
-		patch_entry: u64
-		patch_cpu: u64
-	}
-} else {
-	trampoline_start :: proc() {}
-	trampoline_end :: proc() {}
+@(default_calling_convention = "c")
+foreign _ {
+	trampoline_start :: proc() ---
+	trampoline_end :: proc() ---
+}
+foreign _ {
 	patch_cr3: u64
 	patch_stack: u64
 	patch_entry: u64

@@ -41,8 +41,6 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 			pmm.addr_round_down_to_page(seg.base),
 			pmm.addr_round_up_to_page(seg.end),
 			flags,
-			{},
-			.AllocatedRAM,
 		)
 	}
 
@@ -53,8 +51,6 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 			configPage,
 			configPage + shared.PAGE_SIZE,
 			MMIO_FLAGS,
-			{.Volatile, .InterruptSource},
-			.DeviceMMIO,
 		)
 		pmm.map_kernel_mmio(&kernelState.pmm, configPage, shared.PAGE_SIZE, ._4KB)
 
@@ -67,21 +63,17 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 		pmm.addr_round_down_to_page(devicesStart),
 		pmm.addr_round_up_to_page(devicesEnd),
 		USER_DATA_FLAGS,
-		{},
-		.ExternalPhysical,
 	)
 
-	stackPhys := pmm.alloc_zeroed(&kernelState.pmm, ADAM_STACK_SIZE + shared.PAGE_SIZE)
+	stackPhys := pmm.boot_alloc(&kernelState.pmm, ADAM_STACK_SIZE + shared.PAGE_SIZE)
 	print.kensure(stackPhys != 0, "adam_init: stack alloc failed")
 	usableStart := stackPhys + shared.PAGE_SIZE
-	adam_track_pages(pd, stackPhys, usableStart, {}, {}, .AllocatedRAM)
+	adam_track_pages(pd, stackPhys, usableStart, {})
 	adam_track_pages(
 		pd,
 		usableStart,
 		usableStart + ADAM_STACK_SIZE,
 		USER_DATA_FLAGS,
-		{},
-		.AllocatedRAM,
 	)
 	stackTop := usableStart + ADAM_STACK_SIZE - 8
 	assert(stackTop % 16 == 8)
@@ -102,35 +94,30 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 					break
 				}
 			}
-			resource := resource_init(
-				barStart,
-				barEnd - barStart,
-				pageSize,
-				MMIO_FLAGS,
-				{.Volatile},
-				.DeviceMMIO,
-			)
-			_, inserted := resource_insert(&pd.resources, resource)
-			print.kensure(inserted, "adam_init: failed to track PCI BAR resource")
 			pmm.map_kernel_mmio(&kernelState.pmm, barStart, barEnd - barStart, pageSize)
-
-			detached: [dynamic]u64
-			resource_map(pd.pml4, resource, &detached)
-			assert(len(detached) == 0)
+			region_map(
+				pd.pml4,
+				syscalls.MemRegion {
+					phys = barStart,
+					logical = barStart,
+					size = barEnd - barStart,
+					pageSize = pageSize,
+					flags = MMIO_FLAGS,
+				},
+				bootstrap = true,
+			)
 
 		}
 	}
 
 	#assert(size_of(userschedule.UserSaveArea) <= shared.PAGE_SIZE)
-	saveAreaPhys := pmm.alloc_zeroed(&kernelState.pmm, shared.PAGE_SIZE)
+	saveAreaPhys := pmm.boot_alloc(&kernelState.pmm, shared.PAGE_SIZE)
 	print.kensure(saveAreaPhys != 0, "adam_init: save area alloc failed")
 	adam_track_pages(
 		pd,
 		saveAreaPhys,
 		saveAreaPhys + shared.PAGE_SIZE,
 		USER_DATA_FLAGS,
-		{},
-		.AllocatedRAM,
 	)
 
 	area := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(saveAreaPhys))
@@ -150,14 +137,9 @@ adam_track_pages :: proc(
 	pd: ^ProtectionDomain,
 	start, end: u64,
 	flags: lmem.PageFlags,
-	resourceFlags: MemoryResourceFlags,
-	backend: MemorySlotBackend,
 ) {
 	assert(start % shared.PAGE_SIZE == 0 && end % shared.PAGE_SIZE == 0 && start <= end)
 	for page := start; page < end; page += shared.PAGE_SIZE {
-		pmm.map_page(&kernelState.pmm, pd.pml4, page, page, ._4KB, flags)
-		resource := resource_init(page, shared.PAGE_SIZE, ._4KB, flags, resourceFlags, backend)
-		_, inserted := resource_insert(&pd.resources, resource)
-		print.kensure(inserted, "adam_init: page tracked twice")
+		pmm.map_page(&kernelState.pmm, pd.pml4, page, page, ._4KB, flags, bootstrap = true)
 	}
 }

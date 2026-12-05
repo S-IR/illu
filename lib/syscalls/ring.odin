@@ -26,7 +26,7 @@ RingReapEntry :: struct {
 }
 #assert(size_of(RingReapEntry) == 4)
 
-when !ODIN_TEST && !KERNEL_BUILD {
+when !KERNEL_BUILD {
 	syscall_ring_create_userspace :: proc "contextless" (
 		desc: ^RingDesc,
 	) -> (

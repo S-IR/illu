@@ -15,17 +15,8 @@ CPUIDLeaf :: enum u32 {
 	// more
 }
 
-when !ODIN_TEST {
-	@(default_calling_convention = "c")
-	foreign _ {
-		cpuid_asm :: proc(leaf: CPUIDLeaf, subleaf: u32, result: ^CPUIDResult) ---
-	}
-
-} else {
-	cpuid_asm :: proc "contextless" (leaf: CPUIDLeaf, subleaf: u32, result: ^CPUIDResult) {
-		result.eax = 0
-		result.ebx = 0
-		result.ecx = 0
-		result.edx = 0
-	}
+@(default_calling_convention = "c")
+foreign _ {
+	cpuid_asm :: proc(leaf: CPUIDLeaf, subleaf: u32, result: ^CPUIDResult) ---
 }
+

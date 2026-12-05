@@ -42,41 +42,39 @@ ContractAccessDir :: enum u64 {
 	Write,
 }
 
-when !ODIN_TEST {
-	when !KERNEL_BUILD {
-		syscall_contract_create_userspace :: proc "contextless" (
-			handle: int,
-			phys, size: u64,
-			rRules, wRules: []ContractRule,
-		) -> (
-			err: shared.Error,
-		) {
-			desc := ContractDesc {
-				rPtr   = u64(uintptr(raw_data(rRules))),
-				rCount = u64(len(rRules)),
-				wPtr   = u64(uintptr(raw_data(wRules))),
-				wCount = u64(len(wRules)),
-			}
-			return shared.Error(
-				syscall_contract_create(transmute(u64)handle, phys, size, u64(uintptr(&desc))),
-			)
+when !KERNEL_BUILD {
+	syscall_contract_create_userspace :: proc "contextless" (
+		handle: int,
+		phys, size: u64,
+		rRules, wRules: []ContractRule,
+	) -> (
+		err: shared.Error,
+	) {
+		desc := ContractDesc {
+			rPtr   = u64(uintptr(raw_data(rRules))),
+			rCount = u64(len(rRules)),
+			wPtr   = u64(uintptr(raw_data(wRules))),
+			wCount = u64(len(wRules)),
 		}
+		return shared.Error(
+			syscall_contract_create(transmute(u64)handle, phys, size, u64(uintptr(&desc))),
+		)
+	}
 
-		syscall_contract_memory_access_userspace :: proc "contextless" (
-			dst: u64,
-			buf: []u8,
-			dir: ContractAccessDir,
-		) -> (
-			err: shared.Error,
-		) {
-			return shared.Error(
-				syscall_contract_memory_access(
-					dst,
-					u64(uintptr(raw_data(buf))),
-					u64(len(buf)),
-					u64(dir),
-				),
-			)
-		}
+	syscall_contract_memory_access_userspace :: proc "contextless" (
+		dst: u64,
+		buf: []u8,
+		dir: ContractAccessDir,
+	) -> (
+		err: shared.Error,
+	) {
+		return shared.Error(
+			syscall_contract_memory_access(
+				dst,
+				u64(uintptr(raw_data(buf))),
+				u64(len(buf)),
+				u64(dir),
+			),
+		)
 	}
 }

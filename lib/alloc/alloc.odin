@@ -1,5 +1,4 @@
 package alloc
-import "../../kernel/pmm"
 import "../shared"
 import "../spinlock"
 import "base:intrinsics"
@@ -20,7 +19,6 @@ HeapBlock :: struct {
 Heap :: struct {
 	freeList: ^HeapBlock,
 	lock:     spinlock.Spinlock,
-	pmm:      ^pmm.PMM,
 }
 
 heap_allocator :: proc(heap: ^Heap) -> runtime.Allocator {
@@ -76,7 +74,7 @@ insert_free_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 	heap.freeList = block
 }
 new_heap_page :: proc(heap: ^Heap) -> ^HeapBlock {
-	addr := backend_alloc_pages(heap.pmm, 1)
+	addr := backend_alloc_pages(1)
 	if addr == 0 do return nil
 
 	block := (^HeapBlock)(uintptr(addr))
@@ -195,7 +193,7 @@ free_small_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 
 	if current == current.page && current.size == u64(shared.PAGE_SIZE) - u64(BLOCK_HEADER_SIZE) {
 		assert(current.next == nil && current.prev == nil, "heap: reclaimed block still linked")
-		backend_free_pages(heap.pmm, u64(uintptr(current.page)), 1)
+		backend_free_pages(u64(uintptr(current.page)), 1)
 		return
 	}
 
@@ -235,7 +233,7 @@ large_alloc :: proc(heap: ^Heap, size: int, zeroed: bool) -> (rawptr, runtime.Al
 
 	pages := max(u64(1), (u64(size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
 
-	addr := backend_alloc_pages(heap.pmm, pages)
+	addr := backend_alloc_pages(pages)
 
 	if addr == 0 do return nil, .Out_Of_Memory
 
@@ -292,9 +290,8 @@ heap_free :: proc(heap: ^Heap, p: rawptr, oldSize: int) {
 	if p == nil do return
 
 	if uintptr(p) % uintptr(shared.PAGE_SIZE) == 0 {
-		when KERNEL_BUILD do assert(oldSize > 0, "heap: invalid page allocation size")
 		pages := max(u64(1), (u64(oldSize) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-		backend_free_pages(heap.pmm, u64(uintptr(p)), pages)
+		backend_free_pages(u64(uintptr(p)), pages)
 		return
 	}
 

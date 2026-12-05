@@ -148,14 +148,10 @@ InterruptFrame :: struct #packed {
 	offset_of(userschedule.UserSaveArea, r15) - offset_of(userschedule.UserSaveArea, rax),
 )
 
-interrupt_frame_from_user :: #force_inline proc "contextless" (frame: ^InterruptFrame) -> bool {
-	return (frame.cs & 3) == 3
-}
-
 
 @(export)
 exception_handler :: proc "c" (frame: ^InterruptFrame) {
-	userMode := interrupt_frame_from_user(frame)
+	userMode := (frame.cs & 3) == 3
 	if userMode && cpuMeltdownVulnerable do kernel_switch_cr3()
 
 	context = gKernelCtx

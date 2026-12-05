@@ -1,7 +1,6 @@
 package kernel
 
 import ah "../asm_helpers"
-import "../lib/alloc"
 import "../uefi"
 import "base:runtime"
 import "core:mem"
@@ -20,7 +19,7 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 	print.serial_init_asm()
 	print.serial_writeln("illu kernel alive!")
 
-	cpuid_init_meltdown_check()
+	cpuMeltdownVulnerable = cpuid_meltdown_vulnerable()
 	cpuid_init_speculation_mitigations()
 	cpuid_init_pcid()
 	cpuid_init_xsave()
@@ -42,8 +41,6 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 		has1GBPages = cpuid_has_1gb_pages(),
 	)
 
-	kernelState.heap.pmm = &kernelState.pmm
-	context.allocator = alloc.heap_allocator(&kernelState.heap)
 	gKernelCtx = context
 
 	cpus_init(pmm.phys_to_slice(params.apicIds))

@@ -27,10 +27,6 @@ RDCL_NO_BIT :: u64(0)
 
 cpuMeltdownVulnerable: bool
 
-cpuid_init_meltdown_check :: proc() {
-	cpuMeltdownVulnerable = cpuid_meltdown_vulnerable()
-}
-
 // Meltdown/RDCL is a silicon bug, mostly Intel, roughly 1995-2018 designs.
 // AMD was never affected by the classic variant. Newer CPUs report their own
 // immunity via IA32_ARCH_CAPABILITIES; anything that doesn't report that at

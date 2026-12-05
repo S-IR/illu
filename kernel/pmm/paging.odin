@@ -11,6 +11,7 @@ KERNEL_DIRECT_MAP :: u64(0xFFFF_8000_0000_0000)
 KERNEL_ENTRY_REGION :: u64(0xFFFF_C000_0000_0000)
 KERNEL_ENTRY_REGION_END :: KERNEL_ENTRY_REGION + (u64(1) << PT_SHIFT_PML4)
 KERNEL_HALF_FIRST_PML4_INDEX :: 256
+SHARED_PML4_INDEX :: KERNEL_HALF_FIRST_PML4_INDEX - 1
 ENTRY_REGION_PML4_INDEX :: (KERNEL_ENTRY_REGION >> PT_SHIFT_PML4) & PT_INDEX_MASK
 #assert(ENTRY_REGION_PML4_INDEX == 384)
 #assert((KERNEL_DIRECT_MAP >> PT_SHIFT_PML4) & PT_INDEX_MASK == KERNEL_HALF_FIRST_PML4_INDEX)
@@ -32,12 +33,7 @@ kernelGlobalFlag: lmem.PageFlags
 pages1GB: bool
 entryRegionNext: u64 = KERNEL_ENTRY_REGION
 
-when ODIN_TEST {
-	@(thread_local)
-	directMapBase: u64
-} else {
-	directMapBase: u64
-}
+directMapBase: u64
 
 phys_to_ptr :: #force_inline proc "contextless" (phys: u64) -> rawptr {
 	return rawptr(uintptr(phys + directMapBase))
@@ -100,7 +96,7 @@ paging_init :: proc(
 	ah.write_cr4(cr4 | CR4_PGE)
 
 	directMapBase = KERNEL_DIRECT_MAP
-	p.bitmap = phys_to_slice(p.bitmap)
+	p.refs = phys_to_slice(p.refs)
 }
 
 largest_page_fitting :: proc "contextless" (addr, end: u64) -> lmem.PageSize {
@@ -127,6 +123,7 @@ map_kernel_image :: proc(p: ^PMM, dstPML4: u64, bootstrap := false) {
 pml4_share_kernel_half :: proc "contextless" (dstPML4: u64, entryRegionOnly: bool) {
 	src := ([^]u64)(phys_to_ptr(kernelPML4))
 	dst := ([^]u64)(phys_to_ptr(dstPML4))
+	dst[SHARED_PML4_INDEX] = src[SHARED_PML4_INDEX]
 	if entryRegionOnly {
 		dst[ENTRY_REGION_PML4_INDEX] = src[ENTRY_REGION_PML4_INDEX]
 		return
@@ -141,9 +138,9 @@ entry_region_alloc :: proc(p: ^PMM, bytes: u64, guard: bool) -> u64 {
 	entryRegionNext += bytes
 	print.kensure(entryRegionNext <= KERNEL_ENTRY_REGION_END, "entry_region_alloc: region exhausted")
 	for offset := u64(0); offset < bytes; offset += shared.PAGE_SIZE {
-		phys := alloc_zeroed(p, shared.PAGE_SIZE)
+		phys := early_alloc_zeroed_page(p)
 		print.kensure(phys != 0, "entry_region_alloc: out of memory")
-		map_page(p, kernelPML4, phys, start + offset, ._4KB, {.Present, .Write, .NX} + kernelGlobalFlag)
+		map_page(p, kernelPML4, phys, start + offset, ._4KB, {.Present, .Write, .NX} + kernelGlobalFlag, bootstrap = true)
 	}
 	return start
 }
@@ -213,15 +210,6 @@ slot_available :: proc "contextless" (pml4Phys, logical: u64, size: lmem.PageSiz
 	return table_empty(slot^, table_level(size))
 }
 
-slot_claim :: proc(pml4Phys, logical: u64, size: lmem.PageSize, detached: ^[dynamic]u64) -> bool {
-	if !slot_available(pml4Phys, logical, size) do return false
-	slot := slot_entry(pml4Phys, logical, size)
-	if slot == nil || .Present not_in transmute(lmem.PageFlags)slot^ do return true
-	tables_collect(slot^, table_level(size), detached)
-	slot^ = 0
-	return true
-}
-
 @(private)
 slot_entry :: proc "contextless" (pml4Phys, logical: u64, size: lmem.PageSize) -> ^u64 {
 	table := ([^]u64)(phys_to_ptr(pml4Phys))
@@ -261,17 +249,6 @@ table_empty :: proc "contextless" (entry: u64, level: int) -> bool {
 	return true
 }
 
-@(private)
-tables_collect :: proc(entry: u64, level: int, out: ^[dynamic]u64) {
-	if level > 1 {
-		table := ([^]u64)(phys_to_ptr(entry & ENTRY_ADDR_MASK))
-		for child in table[:PT_ENTRIES] {
-			if .Present in transmute(lmem.PageFlags)child do tables_collect(child, level - 1, out)
-		}
-	}
-	append(out, entry & ENTRY_ADDR_MASK)
-}
-
 ensure_table :: #force_inline proc "contextless" (
 	p: ^PMM,
 	parent: [^]u64,
@@ -289,12 +266,11 @@ ensure_table :: #force_inline proc "contextless" (
 	return ([^]u64)(phys_to_ptr(parent[index] & ENTRY_ADDR_MASK))
 }
 
-@(private)
 early_alloc_zeroed_page :: proc "contextless" (p: ^PMM, limitPhys := max(u64)) -> u64 {
 	limitPage := min(limitPhys / shared.PAGE_SIZE, p.totalPages)
 	for i in p.earlyAllocNextPage ..< limitPage {
-		if is_used(p, i) do continue
-		kset(p, i)
+		if p.refs[i] != 0 do continue
+		p.refs[i] = 1
 		p.earlyAllocNextPage = i + 1
 		phys := i * shared.PAGE_SIZE
 		mem.zero(phys_to_ptr(phys), shared.PAGE_SIZE)

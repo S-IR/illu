@@ -25,7 +25,12 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 	if regionsCount == 0 || regionsCount > syscalls.MAX_REGIONS_PER_CALL do return 0, .InvalidSize
 	regionsBuf: [syscalls.MAX_REGIONS_PER_CALL]syscalls.MMapRegion
 	regions := regionsBuf[:regionsCount]
-	if !user_copy_in(domain, regions, regionsPtr) do return 0, .InvalidSize
+	{
+		domainGuards := [][]byte{mem.ptr_to_bytes(domain)}
+		spinlock.rw_read_lock(&domain.lock, domainGuards)
+		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
+		if !user_copy_in_NO_LOCK(domain, regions, regionsPtr) do return 0, .InvalidSize
+	}
 
 	offsetsBuf: [syscalls.MAX_REGIONS_PER_CALL]u64
 	totalBytes: u64
@@ -45,16 +50,10 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 	if allocatedPhys == 0 do return 0, .OutOfMemory
 	defer if err != .None do pmm.free_pages(&kernelState.pmm, allocatedPhys, totalBytes)
 
-	tlbGen: u64
-	detached: [dynamic]u64
-	defer if tlbGen != 0 {
-		tlb_shootdown(domain, tlbGen)
-		detached_tables_free(&detached)
-	}
+	domainGuards := [][]byte{mem.ptr_to_bytes(domain)}
+	spinlock.rw_write_lock(&domain.lock, domainGuards)
+	defer spinlock.rw_write_unlock(&domain.lock, domainGuards)
 
-	domain_write_lock(domain)
-
-	assert(!resource_overlaps(domain.resources[:], allocatedPhys, totalBytes))
 	for r, i in regions {
 		regionPhys := allocatedPhys + offsetsBuf[i]
 		assert(regionPhys % lmem.page_bytes(r.pageSize) == 0)
@@ -66,28 +65,20 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 		}
 		if .Present in r.flags && !region_mappable(domain.pml4, region) do return 0, .AddressInUse
 	}
-	if reserve_soa(&domain.resources, len(domain.resources) + len(regions)) != nil do return 0, .OutOfMemory
-
-	underlay := memory_underlay_create(allocatedPhys, totalBytes, .AllocatedRAM)
-	for _ in 1 ..< len(regions) do memory_underlay_increment(underlay)
 
 	for r, i in regions {
 		regionPhys := allocatedPhys + offsetsBuf[i]
 		flags := r.flags & {.Present, .Write, .NX, .PWT, .PCD}
 		if .Present in flags do flags += {.User}
-		resource := MemoryResource {
+		region := syscalls.MemRegion {
 			phys     = regionPhys,
 			logical  = regionPhys,
 			size     = r.count * lmem.page_bytes(r.pageSize),
 			pageSize = r.pageSize,
 			flags    = flags,
-			underlay = underlay,
 		}
-		_, inserted := resource_insert(&domain.resources, resource)
-		assert(inserted)
-		if .Present in flags do resource_map(domain.pml4, resource, &detached)
+		if .Present in flags do region_map(domain.pml4, region)
 	}
-	if len(detached) > 0 do tlbGen = domain_tlb_invalidate(domain)
 	return allocatedPhys, .None
 }
 
@@ -140,7 +131,9 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 
 	case .DebugPrint:
 		domain := cpu.currentGrant.domain
-		domain_read_lock(domain)
+		domainGuards := [][]byte{mem.ptr_to_bytes(domain)}
+		spinlock.rw_read_lock(&domain.lock, domainGuards)
+		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
 		if !user_mapped_range_accessible_NO_LOCK(domain, a1, a2, false) do return max(u64), max(u64)
 
 		label := string(([^]u8)(pmm.phys_to_ptr(a1))[:a2])
