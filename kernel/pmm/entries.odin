@@ -3,10 +3,10 @@ import "../../lib/lmem"
 import "../print"
 
 HELD_FLAGS :: lmem.PageFlags{.Write, .PWT, .PCD, .NX}
-CONTRACT_RULES_MASK :: u64(0x7FFF_FFFF_FFFF_F000)
-CONTRACT_RULES_SHIFT :: 9
-CONTRACT_RULES_ALIGN :: 8
-#assert(CONTRACT_RULES_MASK >> 63 == 0 && CONTRACT_RULES_MASK & 0xFFF == 0)
+OBJECT_PTR_MASK :: u64(0x7FFF_FFFF_FFFF_F000)
+OBJECT_PTR_SHIFT :: 9
+OBJECT_PTR_ALIGN :: 8
+#assert(OBJECT_PTR_MASK >> 63 == 0 && OBJECT_PTR_MASK & 0xFFF == 0)
 
 entry_phys :: #force_inline proc "contextless" (entry: u64) -> u64 {
 	return entry & ENTRY_ADDR_MASK
@@ -22,9 +22,9 @@ entry_is_leaf :: proc "contextless" (entry: u64, level: int) -> bool {
 	return level == 0 || .PS in flags
 }
 
-entry_rules :: proc "contextless" (entry: u64) -> u64 {
+entry_object :: proc "contextless" (entry: u64) -> u64 {
 	if .Present in entry_flags(entry) do return 0
-	return (entry & CONTRACT_RULES_MASK) >> CONTRACT_RULES_SHIFT
+	return (entry & OBJECT_PTR_MASK) >> OBJECT_PTR_SHIFT
 }
 
 entry_present :: proc "contextless" (phys: u64, level: int, flags: lmem.PageFlags) -> u64 {
@@ -40,11 +40,11 @@ entry_held :: proc "contextless" (flags: lmem.PageFlags) -> u64 {
 	return transmute(u64)(flags + {.User})
 }
 
-entry_contracted :: proc "contextless" (rulesPhys: u64) -> u64 {
-	print.kassert(rulesPhys != 0 && rulesPhys % CONTRACT_RULES_ALIGN == 0)
-	print.kassert(rulesPhys << CONTRACT_RULES_SHIFT >> CONTRACT_RULES_SHIFT == rulesPhys)
-	encoded := rulesPhys << CONTRACT_RULES_SHIFT
-	print.kassert(encoded & ~CONTRACT_RULES_MASK == 0)
+entry_with_object :: proc "contextless" (objectPhys: u64) -> u64 {
+	print.kassert(objectPhys != 0 && objectPhys % OBJECT_PTR_ALIGN == 0)
+	print.kassert(objectPhys << OBJECT_PTR_SHIFT >> OBJECT_PTR_SHIFT == objectPhys)
+	encoded := objectPhys << OBJECT_PTR_SHIFT
+	print.kassert(encoded & ~OBJECT_PTR_MASK == 0)
 	return encoded | transmute(u64)lmem.PageFlags{.User}
 }
 

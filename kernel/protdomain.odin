@@ -11,17 +11,18 @@ import "print"
 DOMAIN_MAGIC :: u64(0x4E49_414D_4F44_4B49)
 
 ProtectionDomain :: struct {
-	magic:      u64,
-	pml4:       u64,
-	lock:       spinlock.RWLock,
-	grantCpus:  []u64,
-	authority:  u64,
-	mem:        PhysRange,
-	weightFree: u64,
-	tlbGen:     u64,
-	id:         u64,
-	nextDead:   ^ProtectionDomain,
+	using object: KernelObject,
+	magic:        u64,
+	pml4:         u64,
+	lock:         spinlock.RWLock,
+	grantCpus:    []u64,
+	mem:          PhysRange,
+	weightFree:   u64,
+	tlbGen:       u64,
+	id:           u64,
+	nextDead:     ^ProtectionDomain,
 }
+#assert(offset_of(ProtectionDomain, object) == 0)
 
 DomainLayout :: struct {
 	bitsOffset, objectPages: u64,
@@ -64,19 +65,17 @@ protdomain_resolve_target :: proc(
 	if handle < 0 do return nil, false, .InvalidHandle
 
 	domain_read_lock(caller)
-	object, ok := kernel_object_NO_LOCK(caller, u64(handle), size_of(ProtectionDomain))
+	phys, ok := object_find_NO_LOCK(caller, u64(handle), .Domain)
 	if !ok do return nil, false, .InvalidHandle
-	target = (^ProtectionDomain)(object)
-	if intrinsics.atomic_load(&target.magic) != DOMAIN_MAGIC do return nil, false, .InvalidHandle
-	if !range_held_NO_LOCK(caller, target.authority, shared.PAGE_SIZE, {.Write}) do return nil, false, .NoPermission
-	assert(target.mem.phys == u64(handle))
-	object_pin_NO_LOCK(target.mem.phys)
+	target = (^ProtectionDomain)(object_at(phys))
+	if !domain_live_NO_LOCK(target) do return nil, false, .InvalidHandle
+	object_ref(phys, 1)
 	return target, true, .None
 }
 
 domain_unpin :: proc(target: ^ProtectionDomain) {
 	dead: ^ProtectionDomain
-	object_view_release(target.mem.phys, &dead)
+	object_unref(target.mem.phys, 1, &dead)
 	dead_domains_free(&dead)
 }
 
@@ -84,8 +83,9 @@ domain_live_NO_LOCK :: proc "contextless" (d: ^ProtectionDomain) -> bool {
 	return intrinsics.atomic_load(&d.magic) == DOMAIN_MAGIC
 }
 
-protdomain_build :: proc(memPhys, memSize, authority: u64) -> ^ProtectionDomain {
-	assert(memPhys % shared.PAGE_SIZE == 0 && authority % shared.PAGE_SIZE == 0)
+protdomain_build :: proc(memPhys, memSize, entries: u64) -> ^ProtectionDomain {
+	assert(memPhys % shared.PAGE_SIZE == 0)
+	assert(entries >= OBJECT_ALIVE_ENTRY)
 	assert(memSize == CpuInfos.domainPages * shared.PAGE_SIZE)
 	cpuCount := len(kernelState.cpus)
 	layout := domain_layout(cpuCount)
@@ -98,9 +98,9 @@ protdomain_build :: proc(memPhys, memSize, authority: u64) -> ^ProtectionDomain 
 	base := uintptr(pmm.phys_to_ptr(memPhys))
 	pd := (^ProtectionDomain)(rawptr(base))
 	pd^ = {
+		object     = {kind = .Domain, entries = entries},
 		pml4       = pml4,
 		grantCpus  = ([^]u64)(rawptr(base + uintptr(layout.bitsOffset)))[:(cpuCount + 63) / 64],
-		authority  = authority,
 		mem        = {memPhys, memSize},
 		weightFree = userschedule.SCHED_WEIGHT_TOTAL,
 		tlbGen     = tlb_gen_next(),
@@ -114,8 +114,8 @@ protdomain_destroy :: proc(handle: int, caller: ^ProtectionDomain) -> shared.Err
 	pd, pinned := protdomain_resolve_target(handle, caller) or_return
 	dead: ^ProtectionDomain
 	defer {
-		if pinned do object_view_release(pd.mem.phys, &dead)
 		dead_domains_free(&dead)
+		if pinned do domain_unpin(pd)
 	}
 	if pd == caller do return .NoPermission
 	if !domain_kill(pd) do return .InvalidHandle
@@ -123,7 +123,7 @@ protdomain_destroy :: proc(handle: int, caller: ^ProtectionDomain) -> shared.Err
 	return .None
 }
 
-protdomain_free :: proc(pd: ^ProtectionDomain, dead: ^^ProtectionDomain) {
+protdomain_teardown :: proc(pd: ^ProtectionDomain, dead: ^^ProtectionDomain) {
 	assert(pd != nil)
 	assert(pd.pml4 != 0)
 	assert(pd.mem.size > 0)
@@ -131,7 +131,7 @@ protdomain_free :: proc(pd: ^ProtectionDomain, dead: ^^ProtectionDomain) {
 	grant_kill_all(pd)
 	ring_domain_orphan(pd)
 	domain_memory_release(pd, dead)
-	kernel_release(pd.mem)
+	object_unref(pd.mem.phys, OBJECT_ALIVE_ENTRY, dead)
 }
 
 domain_guards :: proc "contextless" (d: ^ProtectionDomain) -> [2][]byte {
@@ -283,20 +283,39 @@ kernel_switch_cr3 :: proc "contextless" () {
 	print.kassert(kernelCr3Value != 0)
 	ah.write_cr3(kernelCr3Value)
 }
-syscall_prot_domain_create :: proc(authority, memPhys, memSize: u64) -> (handle: int, err: shared.Error) {
+syscall_prot_domain_create :: proc(authority, memPhys, memSize: u64) -> (info: u64, err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 	if authority % shared.PAGE_SIZE != 0 do return 0, .NoPermission
 	if memSize != CpuInfos.domainPages * shared.PAGE_SIZE do return 0, .InvalidSize
+	if ranges_overlap({authority, shared.PAGE_SIZE}, {memPhys, memSize}) do return 0, .InvalidRegion
 
 	domain_write_lock(caller)
-	if !range_held_NO_LOCK(caller, authority, shared.PAGE_SIZE, {.Write}) do return 0, .NoPermission
+	authoritySlot, slotInfo, slotErr := authority_slot_NO_LOCK(caller, authority)
+	if slotErr != .None do return slotInfo, slotErr
 	kernel_take_check_NO_LOCK(caller, memPhys, memSize) or_return
 
 	zero_phys(memPhys, memSize)
-	protdomain_build(memPhys, memSize, authority)
-	kernel_take_NO_LOCK(caller, memPhys, memSize, true)
-	return int(memPhys), .None
+	kernel_give_NO_LOCK(caller, memPhys, memSize)
+	protdomain_build(memPhys, memSize, OBJECT_ALIVE_ENTRY + 1)
+	authoritySlot^ = pmm.entry_with_object(memPhys)
+	return 0, .None
+}
+
+authority_slot_NO_LOCK :: proc "contextless" (
+	caller: ^ProtectionDomain,
+	page: u64,
+) -> (
+	slot: ^u64,
+	info: u64,
+	err: shared.Error,
+) {
+	if _, ok := user_range_end(page, shared.PAGE_SIZE); !ok do return nil, 0, .NoPermission
+	leaf, found := pmm.leaf_find(caller.pml4, page)
+	if !found || !leaf_holds(leaf, {.Write}) do return nil, 0, .NoPermission
+	if .Present in pmm.entry_flags(leaf.slot^) do return nil, 0, .AddressInUse
+	if leaf.level > 0 do return nil, missing_table_info(page, leaf.level - 1), .NoTable
+	return leaf.slot, 0, .None
 }
 
 syscall_prot_domain_edit :: proc(
@@ -324,15 +343,9 @@ syscall_prot_domain_edit :: proc(
 	defer {
 		if tlbGen != 0 do tlb_shootdown(target, tlbGen)
 		dead: ^ProtectionDomain
-		for r in released[:releasedCount] {
-			if r.head {
-				object_view_release(r.phys, &dead)
-			} else {
-				pmm.refs_release(&kernelState.pmm, r.phys, r.size)
-			}
-		}
-		if pinned do object_view_release(target.mem.phys, &dead)
+		released_free(released[:releasedCount], &dead)
 		dead_domains_free(&dead)
+		if pinned do domain_unpin(target)
 	}
 
 	domains_write_lock(caller, target)

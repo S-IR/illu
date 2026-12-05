@@ -90,8 +90,10 @@ when !ODIN_TEST && !KERNEL_BUILD {
 		page := kernel_pages_alloc_userspace(1) or_return
 		regions := [1]MemRegion{{phys = page, logical = addr, size = table_covers(level)}}
 		err := syscall_prot_domain_edit_userspace(handle, regions[:], .LinkTable)
-		viewErr := mem_free_userspace(page, shared.PAGE_SIZE)
-		assert_contextless(viewErr == .None)
+		if err != .None {
+			freeErr := mem_free_userspace(page, shared.PAGE_SIZE)
+			assert_contextless(freeErr == .None)
+		}
 		return err
 	}
 }

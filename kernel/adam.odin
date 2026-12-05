@@ -19,12 +19,6 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	print.serial_writeln("adam: starting init")
 	pcies := pmm.phys_to_slice(pciesPhys)
 
-	authority: u64
-	for seg in adamImg.segments {
-		if .W in seg.perms do authority = pmm.addr_round_down_to_page(seg.base)
-	}
-	print.kensure(authority != 0, "adam_init: adam has no writable page for authority")
-
 	fakeStart := fake_start(kernelState.pmm.physEnd, pcies)
 	print.kensure(fakeStart < USER_ADDR_END, "adam_init: no room for fake space")
 	kernelState.fakeStart = fakeStart
@@ -34,7 +28,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	domainBytes := CpuInfos.domainPages * shared.PAGE_SIZE
 	domainMem := pmm.boot_alloc(&kernelState.pmm, domainBytes)
 	print.kensure(domainMem != 0, "adam_init: domain memory alloc failed")
-	pd := protdomain_build(domainMem, domainBytes, authority)
+	pd := protdomain_build(domainMem, domainBytes, OBJECT_ALIVE_ENTRY)
 
 	for seg in adamImg.segments {
 		flags := lmem.PageFlags{.Present, .User, .NX}

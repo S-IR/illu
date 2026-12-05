@@ -52,6 +52,7 @@ adam_dispatch_pci_device :: proc(
 				if cleanupErr != .None do log.write(&adamLog, .Error, cleanupErr, u64(device.classCode))
 			}
 
+
 			table, capOffset := pci.msix_table(device) or_return
 			cpus := userschedule.cpu_infos(
 				(^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR)),
@@ -80,25 +81,17 @@ adam_dispatch_pci_device :: proc(
 				pci.CONFIG_COMMAND_OFFSET,
 				command | pci.COMMAND_INTX_DISABLE,
 			)
-
+			pages, successful := diskhelpers.disk_calculate_pages(nvmeDisk.dev.lbaSize, blockCount)
+			if !successful do return .Failed, .NvmeBlockSizeUnsupported
+			diskBase := fake_pages_alloc(pages)
 			nvmeDisk.queue.info = nvme.queue_pair_create(&nvmeDisk.dev, NVME_MSIX_ROW) or_return
 			nvmeDisk.queue = nvme.queue_init(nvmeDisk.queue.info) or_return
-			nvmeDisk.rings = nvme_rings_create(&nvmeDisk.dev, blockCount) or_return
-			disk: diskhelpers.Disk
-			{
-				addrGuards := [][]u8{mem.ptr_to_bytes(&gs.nextMadeUpAddr)}
-				spinlock.lock(&gs.nextMadeUpAddr.lock, addrGuards)
-				defer spinlock.unlock(&gs.nextMadeUpAddr.lock, addrGuards)
-				used: int
-				disk, used = diskhelpers.disk_new(
-					nvmeDisk,
-					nvmeDisk.dev.lbaSize,
-					blockCount,
-					gs.nextMadeUpAddr.v,
-				)
-				if used == -1 do return .Failed, .NvmeBlockSizeUnsupported
-
-				gs.nextMadeUpAddr.v += u64(used)
+			nvmeDisk.rings = nvme_rings_create(&nvmeDisk.dev, diskBase, blockCount) or_return
+			disk := diskhelpers.Disk {
+				driver     = nvmeDisk,
+				base       = diskBase,
+				blockCount = blockCount,
+				blockSize  = nvmeDisk.dev.lbaSize,
 			}
 			{
 				diskGuards := [][]u8{mem.ptr_to_bytes(&disks), mem.slice_to_bytes(disks.v[:])}

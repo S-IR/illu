@@ -71,7 +71,7 @@ when !ODIN_TEST {
 	when !KERNEL_BUILD {
 		@(default_calling_convention = "sysv")
 		foreign _ {
-			syscall_prot_domain_create :: proc(authority, memPtr, memSize: u64) -> (err: u64, handle: int) ---
+			syscall_prot_domain_create :: proc(authority, memPtr, memSize: u64) -> (err: u64, info: u64) ---
 			syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op: u64) -> (err: u64, info: u64) ---
 			syscall_prot_domain_destroy :: proc(handle: int) -> (err: u64) ---
 			syscall_grant_spawn :: proc(handle: int, cpu: u64, saveArea: u64, weight: u64, entry: u64) -> (err: u64, growBytes: u64) ---
@@ -82,10 +82,10 @@ when !ODIN_TEST {
 			user_resume :: proc() ---
 			syscall_contract_create :: proc(handle, phys, size, descPtr: u64) -> (err: u64, info: u64) ---
 			syscall_contract_memory_access :: proc(dst, buf, len, dir: u64) -> (err: u64) ---
-			syscall_ring_create :: proc(descPtr: u64) -> (err: u64, handle: int) ---
+			syscall_ring_create :: proc(descPtr: u64) -> (err: u64, info: u64) ---
 			syscall_ring_submit :: proc(handle: int, entriesPtr, n, tokensOutPtr: u64) -> (err: u64, accepted: u64) ---
 			syscall_ring_reap :: proc(handle: int, tokensPtr, n, outPtr: u64) -> (err: u64, finished: u64) ---
-			syscall_ring_destroy :: proc(handle: int) -> (err: u64, memBytes: u64) ---
+			syscall_ring_destroy :: proc(handle: int) -> (err: u64) ---
 			syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: u64) ---
 		}
 
@@ -153,12 +153,19 @@ when !ODIN_TEST {
 			info := (^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR))
 			bytes := info.domainPages * shared.PAGE_SIZE
 			mem := kernel_pages_alloc_userspace(info.domainPages) or_return
-			rawErr, rawHandle := syscall_prot_domain_create(authority, mem, bytes)
-			if shared.Error(rawErr) != .None {
+			for {
+				rawErr, rawInfo := syscall_prot_domain_create(authority, mem, bytes)
+				err = shared.Error(rawErr)
+				if err == .None do return int(authority), .None
+				if err == .NoTable {
+					addr, level := missing_table_decode(rawInfo)
+					err = table_link_userspace(max(int), addr, level)
+					if err == .None do continue
+				}
 				freeErr := mem_free_userspace(mem, bytes)
 				assert_contextless(freeErr == .None)
+				return -1, err
 			}
-			return rawHandle, shared.Error(rawErr)
 		}
 
 		prot_domain_edit_once_userspace :: proc "contextless" (
@@ -196,12 +203,7 @@ when !ODIN_TEST {
 		) -> (
 			err: shared.Error,
 		) {
-			destroyErr := shared.Error(syscall_prot_domain_destroy(handle))
-			if destroyErr != .None do return destroyErr
-			info := (^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR))
-			viewErr := mem_free_userspace(u64(handle), info.domainPages * shared.PAGE_SIZE)
-			assert_contextless(viewErr == .None)
-			return .None
+			return shared.Error(syscall_prot_domain_destroy(handle))
 		}
 
 	}

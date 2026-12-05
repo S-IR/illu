@@ -24,6 +24,7 @@ RingSlot :: struct {
 RING_MAGIC :: u64(0x474E_4952_4B49_4C4C)
 
 Ring :: struct {
+	using object:   KernelObject,
 	magic:          u64,
 	next, prev:     ^Ring,
 	nextZombie:     ^Ring,
@@ -33,7 +34,10 @@ Ring :: struct {
 	cq:             syscalls.RingCq,
 	authorityPages: u64,
 	pinsPerEntry:   u64,
+	listPages:      u64,
+	lists:          u64,
 	rules:          []syscalls.ContractRule,
+	steps:          u64,
 	ranges:         [4]PhysRange,
 	mem:            PhysRange,
 	mutable:        struct {
@@ -47,6 +51,7 @@ Ring :: struct {
 		pins:       []PhysRange,
 	},
 }
+#assert(offset_of(Ring, object) == 0)
 #assert(size_of(Ring) <= syscalls.RING_HEADER_BYTES)
 #assert(size_of(RingSlot) == syscalls.RING_SLOT_BYTES)
 #assert(size_of(PhysRange) == syscalls.RING_PIN_BYTES)
@@ -74,7 +79,7 @@ ring_unlock :: proc "contextless" (r: ^Ring, g: [4][]byte) {
 }
 
 
-syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
+syscall_ring_create :: proc(descPtr: u64) -> (info: u64, err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 
@@ -95,12 +100,12 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	if rd.authority % shared.PAGE_SIZE != 0 do return 0, .InvalidRing
 	if _, ok := user_range_end(rd.authority, rd.authorityPages * shared.PAGE_SIZE); !ok do return 0, .InvalidRing
 	if rd.cq.phys % 8 != 0 || rd.cq.entrySize % 8 != 0 do return 0, .InvalidRing
-	if rd.rulesCount == 0 do return 0, .InvalidRules
+	if rd.rulesCount == 0 || rd.steps == 0 do return 0, .InvalidRules
 
 	sqBytes, sqOverflow := intrinsics.overflow_mul(rd.sq.depth, rd.sq.entrySize)
 	cqBytes, cqOverflow := intrinsics.overflow_mul(rd.cq.depth, rd.cq.entrySize)
 	if sqOverflow || cqOverflow do return 0, .InvalidRing
-	layout, layoutOk := syscalls.ring_mem_layout(rd.sq.depth, rd.pinsPerEntry, rd.rulesCount)
+	layout, layoutOk := syscalls.ring_mem_layout(rd.sq.depth, rd.pinsPerEntry, rd.rulesCount, rd.listPages)
 	if !layoutOk || layout.bytes != rd.memSize do return 0, .InvalidRing
 
 	ranges := [4]PhysRange {
@@ -113,10 +118,15 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 		if ranges_overlap(a, b) do return 0, .InvalidRing
 	}
 	for r in ranges do if ranges_overlap(r, {rd.memPtr, rd.memSize}) do return 0, .InvalidRing
+	authority := PhysRange{rd.authority, rd.authorityPages * shared.PAGE_SIZE}
+	for r in ranges do if ranges_overlap(r, authority) do return 0, .InvalidRing
+	if ranges_overlap(authority, {rd.memPtr, rd.memSize}) do return 0, .InvalidRing
 
 	domain_write_lock(caller)
 
-	if !range_held_NO_LOCK(caller, rd.authority, rd.authorityPages * shared.PAGE_SIZE, {.Write}) do return 0, .NoPermission
+	for page := authority.phys; page < authority.phys + authority.size; page += shared.PAGE_SIZE {
+		if _, slotInfo, slotErr := authority_slot_NO_LOCK(caller, page); slotErr != .None do return slotInfo, slotErr
+	}
 	for r, i in ranges {
 		need := HoldNeeds{.Write, .Ram} if i < 2 else {.Write}
 		if !range_held_NO_LOCK(caller, r.phys, r.size, need) do return 0, .NotOwned
@@ -129,19 +139,23 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	rules := ([^]syscalls.ContractRule)(rawptr(base + uintptr(layout.rules)))[:rd.rulesCount]
 	if !rules_copy_in_NO_LOCK(caller, rules, rd.rulesPtr) do return 0, .InvalidAddress
 	if !contract_validate(rules, true) do return 0, .InvalidRules
-	kernel_take_NO_LOCK(caller, rd.memPtr, rd.memSize, true)
+	kernel_give_NO_LOCK(caller, rd.memPtr, rd.memSize)
 	for r in ranges do pmm.refs_take(&kernelState.pmm, r.phys, r.size)
 
 	ring := (^Ring)(rawptr(base))
 	freeTokens := ([^]u16)(rawptr(base + uintptr(layout.tokens)))[:rd.sq.depth]
 	for &token, i in freeTokens do token = u16(i)
 	ring^ = {
+		object = {kind = .Ring, entries = rd.authorityPages + OBJECT_ALIVE_ENTRY},
 		authority = rd.authority,
 		sq = rd.sq,
 		cq = rd.cq,
 		authorityPages = rd.authorityPages,
 		pinsPerEntry = rd.pinsPerEntry,
+		listPages = rd.listPages,
+		lists = rd.memPtr + layout.lists,
 		rules = rules,
+		steps = rd.steps,
 		ranges = ranges,
 		mem = {rd.memPtr, rd.memSize},
 	}
@@ -150,13 +164,18 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	ring.mutable.pins = ([^]PhysRange)(rawptr(base + uintptr(layout.pins)))[:rd.sq.depth * rd.pinsPerEntry]
 	ring.mutable.freeCount = rd.sq.depth
 	ring.mutable.cqPhase = 1
+	for page := authority.phys; page < authority.phys + authority.size; page += shared.PAGE_SIZE {
+		slot, _, slotErr := authority_slot_NO_LOCK(caller, page)
+		assert(slotErr == .None)
+		slot^ = pmm.entry_with_object(rd.memPtr)
+	}
 
 	intrinsics.atomic_store(&ring.magic, RING_MAGIC)
 	rings_lock()
 	ring.next = kernelState.ringsHead
 	if ring.next != nil do ring.next.prev = ring
 	kernelState.ringsHead = ring
-	return int(rd.memPtr), .None
+	return 0, .None
 }
 field_fits :: proc(offset, width, size: u64) -> bool {
 	return size >= width && offset <= size - width
@@ -203,13 +222,17 @@ syscall_ring_submit :: proc(
 		}
 		token := ring.mutable.freeTokens[ring.mutable.freeCount - 1]
 		ppe := ring.pinsPerEntry
+		listBytes := ring.listPages * shared.PAGE_SIZE
+		list := PhysRange{ring.lists + u64(token) * listBytes, listBytes}
 
 		used, ok := contract_run_NO_LOCK(
 			ring.rules,
+			ring.steps,
 			slot,
 			0,
 			caller,
 			ring.mutable.pins[u64(token) * ppe:][:ppe],
+			list,
 		)
 		if !ok {
 			entryErr = .Denied; break
@@ -379,20 +402,22 @@ syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
 }
 
 
-syscall_ring_destroy :: proc(handle: int) -> (memBytes: u64, err: shared.Error) {
+syscall_ring_destroy :: proc(handle: int) -> (err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 
 	domain_read_lock(caller)
-	ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
+	ring, cap := ring_resolve_NO_LOCK(handle, caller) or_return
+	if cap != ring.authorityPages do return .NoPermission
 	{
 		ring_lock(ring)
-		if !ring_live_NO_LOCK(ring) do return 0, .InvalidHandle
+		if !ring_live_NO_LOCK(ring) do return .InvalidHandle
 		ring_cq_drain_NO_LOCK(ring)
-		if ring.mutable.inFlight > 0 do return 0, .Busy
+		if ring.mutable.inFlight > 0 do return .Busy
 		intrinsics.atomic_store(&ring.magic, 0)
 	}
-	return ring_teardown(ring), .None
+	ring_teardown(ring)
+	return .None
 }
 
 ring_live_NO_LOCK :: proc "contextless" (ring: ^Ring) -> bool {
@@ -450,7 +475,7 @@ rings_zombie_reap :: proc() {
 	}
 }
 
-ring_teardown :: proc(ring: ^Ring) -> (memBytes: u64) {
+ring_teardown :: proc(ring: ^Ring) {
 	assert(!ring_live_NO_LOCK(ring))
 	assert(ring.nextZombie == nil)
 	{
@@ -469,9 +494,9 @@ ring_teardown :: proc(ring: ^Ring) -> (memBytes: u64) {
 		assert(ring.mutable.freeCount == ring.sq.depth)
 	}
 	for r in ring.ranges do pmm.refs_release(&kernelState.pmm, r.phys, r.size)
-	ringMem := ring.mem
-	kernel_release(ringMem)
-	return ringMem.size
+	dead: ^ProtectionDomain
+	object_unref(ring.mem.phys, OBJECT_ALIVE_ENTRY, &dead)
+	assert(dead == nil)
 }
 
 ring_resolve_NO_LOCK :: proc(
@@ -484,11 +509,11 @@ ring_resolve_NO_LOCK :: proc(
 ) {
 	assert(caller != nil)
 	if handle < 0 do return nil, 0, .InvalidHandle
-	object, ok := kernel_object_NO_LOCK(caller, u64(handle), size_of(Ring))
+	phys, ok := object_find_NO_LOCK(caller, u64(handle), .Ring)
 	if !ok do return nil, 0, .InvalidHandle
-	ring = (^Ring)(object)
-	cap = range_held_pages_NO_LOCK(caller, ring.authority, ring.authorityPages, {.Write})
-	if cap == 0 do return nil, 0, .NoPermission
+	ring = (^Ring)(object_at(phys))
+	cap = object_entries_NO_LOCK(caller, ring.authority, ring.authorityPages, phys)
+	assert(cap > 0)
 	return ring, cap, .None
 }
 ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (waitAddr, waitOld: u64) {

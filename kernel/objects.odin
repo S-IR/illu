@@ -1,7 +1,23 @@
 package kernel
+import "../lib/shared"
 import "../lib/spinlock"
 import "base:intrinsics"
 import "pmm"
+import "print"
+
+ObjectKind :: enum u64 {
+	None,
+	Contract,
+	Ring,
+	Domain,
+}
+
+KernelObject :: struct {
+	kind:    ObjectKind,
+	entries: u64,
+}
+
+OBJECT_ALIVE_ENTRY :: u64(1)
 
 @(deferred_none = rings_unlock)
 rings_lock :: proc "contextless" () {
@@ -12,34 +28,85 @@ rings_unlock :: proc "contextless" () {
 	spinlock.unlock(&kernelState.ringsLock, nil)
 }
 
-object_pin_NO_LOCK :: proc "contextless" (phys: u64) {
-	pmm.refs_take(&kernelState.pmm, phys, size_of(u64))
+object_at :: proc "contextless" (phys: u64) -> ^KernelObject {
+	print.kassert(phys != 0 && phys % pmm.OBJECT_PTR_ALIGN == 0)
+	return (^KernelObject)(pmm.phys_to_ptr(phys))
 }
 
-object_view_release :: proc(phys: u64, dead: ^^ProtectionDomain) {
-	KERNEL_AND_LAST_VIEW :: 2
-	killed := false
-	for {
-		old := pmm.refs_load(&kernelState.pmm, phys)
-		assert(old >= 1)
-		if old == KERNEL_AND_LAST_VIEW && !killed {
-			object_kill(phys, dead)
-			killed = true
-		}
-		if pmm.refs_page_swap(&kernelState.pmm, phys, old, old - 1) do return
+object_find_NO_LOCK :: proc "contextless" (
+	domain: ^ProtectionDomain,
+	addr: u64,
+	kind: ObjectKind,
+) -> (
+	phys: u64,
+	ok: bool,
+) {
+	print.kassert(kind != .None)
+	if _, inRange := user_range_end(addr, 1); !inRange do return 0, false
+	leaf, found := pmm.leaf_find(domain.pml4, addr)
+	if !found do return 0, false
+	phys = pmm.entry_object(leaf.slot^)
+	if phys == 0 || object_at(phys).kind != kind do return 0, false
+	print.kassert(leaf.level == 0)
+	return phys, true
+}
+
+object_entries_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, addr, pages, phys: u64) -> (count: u64) {
+	print.kassert(addr % shared.PAGE_SIZE == 0)
+	for page in 0 ..< pages {
+		leaf, found := pmm.leaf_find(domain.pml4, addr + page * shared.PAGE_SIZE)
+		if found && pmm.entry_object(leaf.slot^) == phys do count += 1
+	}
+	return count
+}
+
+object_ref :: proc "contextless" (phys, count: u64) {
+	old := intrinsics.atomic_add(&object_at(phys).entries, count)
+	print.kassert(old > 0, "object_ref: object already freed")
+}
+
+object_unref :: proc(phys, count: u64, dead: ^^ProtectionDomain) {
+	assert(count > 0)
+	object := object_at(phys)
+	old := intrinsics.atomic_sub(&object.entries, count)
+	assert(old >= count)
+	switch old - count {
+	case 0:
+		object_free(object)
+	case 1:
+		object_kill(object, dead)
 	}
 }
 
-object_kill :: proc(phys: u64, dead: ^^ProtectionDomain) {
-	magic := intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(phys)))
-	switch magic {
-	case DOMAIN_MAGIC:
-		pd := (^ProtectionDomain)(pmm.phys_to_ptr(phys))
+@(private = "file")
+object_kill :: proc(object: ^KernelObject, dead: ^^ProtectionDomain) {
+	switch object.kind {
+	case .Contract:
+	case .Ring:
+		ring_kill((^Ring)(object))
+	case .Domain:
+		pd := (^ProtectionDomain)(object)
 		if domain_kill(pd) do dead_push(dead, pd)
-	case RING_MAGIC:
-		ring_kill((^Ring)(pmm.phys_to_ptr(phys)))
-	case:
-		assert(magic == 0)
+	case .None:
+		unreachable()
+	}
+}
+
+@(private = "file")
+object_free :: proc(object: ^KernelObject) {
+	switch object.kind {
+	case .Contract:
+		kernel_release((^ContractRules)(object).mem)
+	case .Ring:
+		ring := (^Ring)(object)
+		assert(!ring_live_NO_LOCK(ring))
+		kernel_release(ring.mem)
+	case .Domain:
+		pd := (^ProtectionDomain)(object)
+		assert(!domain_live_NO_LOCK(pd))
+		kernel_release(pd.mem)
+	case .None:
+		unreachable()
 	}
 }
 
@@ -62,6 +129,6 @@ dead_domains_free :: proc(dead: ^^ProtectionDomain) {
 		pd := dead^
 		dead^ = pd.nextDead
 		pd.nextDead = nil
-		protdomain_free(pd, dead)
+		protdomain_teardown(pd, dead)
 	}
 }

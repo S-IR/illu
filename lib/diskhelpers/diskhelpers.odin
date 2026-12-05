@@ -10,8 +10,8 @@ NvmeDisk :: struct {
 	rings: NvmeRings,
 }
 NvmeRing :: struct {
-	handle:  int,
-	info:    nvme.QueueInfo,
+	handle: int,
+	info:   nvme.QueueInfo,
 }
 NvmeRings :: struct {
 	authority: u64,
@@ -29,34 +29,13 @@ Disk :: struct {
 }
 
 
-disk_new :: proc(
-	driver: DiskDriver,
-	blockSize: u32,
-	blockCount: u64,
-	startingMadeUpAddr: u64,
-) -> (
-	disk: Disk,
-	used: int,
-) {
-	assert(driver != nil)
+disk_calculate_pages :: proc(blockSize: u32, blockCount: u64) -> (pages: u64, ok: bool) {
 	assert(blockSize > 0)
-
-
-	if blockCount > (max(u64) / u64(blockSize)) do return {}, -1
 	bytes, overflown := intrinsics.overflow_mul(blockCount, u64(blockSize))
-	if overflown do return {}, -1
-	if bytes > max(u64) - (shared.PAGE_SIZE - 1) do return {}, -1
-	size := (bytes + shared.PAGE_SIZE - 1) & ~u64(shared.PAGE_SIZE - 1)
-	if size > max(u64) - startingMadeUpAddr do return {}, -1
-	if size > u64((max(int))) do return {}, -1
-
-
-	return Disk {
-		driver = driver,
-		base = startingMadeUpAddr,
-		blockCount = blockCount,
-		blockSize = blockSize,
-	}, int(size)
+	if overflown do return 0, false
+	pages = bytes / shared.PAGE_SIZE
+	if bytes % shared.PAGE_SIZE != 0 do pages += 1
+	return pages, true
 }
 
 DiskPending :: union {

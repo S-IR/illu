@@ -1,5 +1,23 @@
 # claude memory (terse)
 
+## RESUME HERE (2026-12-05) - disk line: per-command memory for ring commands
+
+Goal (user): finish ifs, secure for many programs at once, perf really really important.
+
+Code state (builds `odin build . -debug`, NOT booted; boot before these changes ok: nvme + rings create + ifs mount + ifs_test, ifs still on adam's RAW queue):
+- Contracts (kernel/contracts.odin, lib/syscalls/contracts.odin, contracts.md): jumps any direction + step budget set by author (ContractDesc.steps, RingDesc.steps, Ring.steps, ContractRules.steps; 0 invalid; out = deny). Ops: ListR/W (a = src reg caller page-addr array, b = count reg, imm = dst reg in slot list; HasPerm + Pin each page; regs advance; n 0 no-op), Ld64 (caller qword, held R .Mapped RAM), StList (qword inside slot list), ListBase. Copy op deleted. Kernel knows NO list format (user: nvme logic in kernel in any sense = bad).
+- lib/nvme/contract.odin: io_rules >2-page branch = loop walking caller's native PRP chain into slot list (ListR/W runs, Ld64 src link (must be page aligned), StList dst link). IO_RULES 96, LIST_LOOP_RULES 48. contract_rules(..., maxTransfer) -> (c, steps). ring_desc(info, authority, authorityPages, rules, steps): pinsPerEntry = 1 + maxTransfer/PAGE, listPages from maxTransfer. Python mirror sim of loop logic ok (all offsets, 2..1600 + 65536 entries); emitted rule bytes untested.
+- PRP spec facts (NVMe 2.0c 4.1.1, checked): PRP2 list ptr qword aligned, may have offset; list entries offset 0; last entry of a list page = link only if more list pages needed; next list page page aligned. MPS 0 = 4KB (adam never sets CC.MPS). NLB 16 bit 0-based; MDTS 0 = no limit (device.maxTransfer = min(MDTS, 65536*lbaSize), lib/nvme/init.odin:119).
+
+OPEN PROBLEM (discussing now, start over on design):
+- Per-slot worst-case reserve (pins + list pages in ring memory) REJECTED by user: ring too dense; MDTS 0 drive = ~1MB pins + 516KB list per slot x depth x rings.
+- User requirement: if a command needs memory, the PROGRAM gives it memory (per command). That must NOT serialize anything (per-cpu rings stay parallel).
+- Facts found: ring_submit takes caller domain READ lock then ring lock (kernel/ring.odin:195,205). Page-table edits take domain write lock (would serialize a program's submits across cpus). Flipping an unmapped leaf entry by CAS under the read lock is a HOLE: all held checks (contract HasPerm/Pin/ListR entries on unmapped pages, ContractMemoryAccess plain path kernel/contracts.odin:123-149) assume held state is stable under the read lock. Trace: ring A checks+pins page X, ring B flips X to scratch and writes its list there, device writes disk data into X, B's device reads attacker data as PRP list.
+- Rejected/failed proposals this session: kernel parsing links (nvme logic), flat caller array (breaks "allow everything nvme allows"), imm chain period, unroll (6500 rules), per-slot reserve, per-command flip under read lock (hole), write lock per command (serializes). "Give scratch reserve once" was proposed, user did not accept.
+- Pending after this: nvme client lib on rings (diskhelpers ring variant, per-cpu ring = cpu_current_index), adam runs ifs_test through a ring, second program with one file's disk pages (out-of-file write denied). Phase 2 (ask user): multi-writer disk allocation + reuse hole (decided 15) + disk pin visibility; ifs extents page aligned for per-file grants; device access handout.
+
+Session lessons (user very angry 2026-12-05): never claim something unchecked ("no nvme left", "breaks nothing", "1 page covers it" were false); never decide logic yourself, ask; no walls of text, important caveats FIRST and short; check proposals against CLAUDE.md + root mds BEFORE sending; audit concurrency (read-lock assumptions) before proposing lock changes; no made-up limits; "you do it" = do it.
+
 ## Work rules (user)
 
 - Never invent limits or design and present them as fact. Facts: cite file:line or spec. Proposals: label them, the user decides.
@@ -16,6 +34,7 @@
 - To debug: get data first (prints), then hunt the bug.
 - Build: `odin run . -debug` (also rebuilds firstpe.exe). Tests: `odin test kernel/pmm -debug`, `odin test kernel -debug -define:KERNEL_BUILD=true`.
 - Words: "grant" = CPU time slices ONLY. Memory: share / give / delete.
+- User 2026-12-05: "why you aking up random max limits again even though i said dont do that?" (Claude had added RING_LIST_ENTRIES_MAX 512 by skipping PRP list chains.)
 - Refactor split (user 2026-12-03): Claude does the tedious no-new-logic work (remove code, move things, create types, tidy). Stops at fn bodies with new logic: explains step by step where + what, user writes them.
 
 ## Toolchain
@@ -85,7 +104,7 @@ Proposed order (user to confirm):
 4. refs read-only next to CPU info. Decided A 2026-12-04: PML4 slot 255 = kernel-built shared region (CPU info + refs), .User read-only NX, built once in kernelPML4, every domain copies PML4[255]. 4KB pages, no 2MB alignment (user: keep small). Fake space ends at SHARED_REGION_BASE 0x7F80_0000_0000 (amends 11).
    - Mechanical DONE 2026-12-04 (builds): userschedule SHARED_REGION_BASE / REFS_ADDR (= base) / CPU_INFO_ADDR; pmm.SHARED_PML4_INDEX = 255; pml4_share_kernel_half copies slot 255 always; pml4_destroy skips 255; USER_ADDR_END = SHARED_REGION_BASE (all user range checks reject slot 255, cpu-info overlap check gone); cpu_info_map -> shared_region_map() on kernelPML4, called once at end of cpus_init.
    - refs mapping loop in shared_region_map + CpuInfoPage.refsCount (filled in cpus_init) DONE (user). Boot + ring nvme test ok 2026-12-04. Step 4 DONE. Not yet proven: no program reads REFS_ADDR yet.
-5. RESUME HERE (2026-12-04): page-table-permissions refactor CODE DONE (see FINAL DESIGN below), builds, NOT BOOTED. Next: user boots .zed/debug.sh, fix what breaks, then disk line (step 10). Ring/memory runtime tests (adam/ringtest*.odin, firstpe/ringtest.odin) + kernel_model_test DELETED 2026-12-04 (user: rewrite tests from scratch later). PCID_SLOTS=8 (user: does not care). kernel package has 0 tests. Staged protdomain-resources.odin may have lost user's staged version (Claude overwrote index from f3f5a79).
+5. (old resume point, done) 2026-12-04: page-table-permissions refactor CODE DONE (see FINAL DESIGN below), builds, NOT BOOTED. Next: user boots .zed/debug.sh, fix what breaks, then disk line (step 10). Ring/memory runtime tests (adam/ringtest*.odin, firstpe/ringtest.odin) + kernel_model_test DELETED 2026-12-04 (user: rewrite tests from scratch later). PCID_SLOTS=8 (user: does not care). kernel package has 0 tests. Staged protdomain-resources.odin may have lost user's staged version (Claude overwrote index from f3f5a79).
    OLD: PTE encoding + one walker "does D hold R with W" (present + non-present, all levels, rule B).
    - DECIDED 2026-12-04 (user ok P1-P7): P1 held marker = U bit (2) at all levels; present also needs phys == addr (rule B); non-present = always leaf of its level. P2 non-present reuses hw positions W(1) PWT/PCD(3,4) NX(63); map = set P + addr = identity. P3 contracted = non-present, U=1, W=0, bits 12-62 = rulesPhys >> 3 (nonzero); 0 = plain held. P4 drop Volatile: not-RAM = idx >= len(refs) or REFS_NOT_RAM; user_copy refuses not-RAM. P5 drop InterruptSource (no reader). P6 ContractRules += base, size, entryCount; access checks pages of dst and dst+len-1 point at same rules. P7 contracted entries not shareable onward.
    - Split rule needed (adam's 512GB entry). User: kernel does it. Proposed (unconfirmed): explicit Split {addr, level} op in edit batch, 1 table page, children copy parent flags, present parent -> shootdown, delete stays infallible.
@@ -102,6 +121,7 @@ Proposed order (user to confirm):
      * Ring authority = pages (authoritySize in pages, cap = pages held W). Domain authority = 1 page held W. Adam gets [fakeStart, USER_ADDR_END) non-present W; fakeStart = roundup(max(4GB, mem map end, BAR ends), 1GB), published in CpuInfoPage. Adam bump-allocates fake pages.
      * CODE DONE 2026-12-04 (builds: odin run . -debug, odin test kernel/pmm, odin test kernel). NOT booted yet. Files: kernel/memory.odin (walker checks, take, edit ops, destroy walk), kernel/pmm/entries.odin (encoding, leaf_find, slot_find), protdomain/contracts/ring/grant/adam/cpu rewritten, memory-resource + protdomain-resources + pml4_helpers deleted. lib/syscalls/memory.odin (mem_alloc/free, table_link), lib/alloc userland-only (page free needs oldSize > 0), adam fake_pages_alloc (gs.nextFakeAddr).
      * BOOTED 2026-12-04: throwaway adam/memtest.odin (DELETED after, user) passed; adam_start now dumps log before alive_loop. Covered: alloc/free refs, claim AddressInUse/Taken, domain create/share/LinkTable/delete/destroy refs, wait_on, cross-cpu grant spawn + wake + exit. nvme init + ifs mount + ifs_test ok. Bugs fixed: mem_alloc_userspace pass-2 break hit pass 1 when from == 0 (cpu0 always OOM); edit_share/edit_claim `or_return` dropped NoTable info (lib linked table at addr 0).
+     * NO VIEWS / NO HANDLE PAGES (user 2026-12-05, supersedes KernelObject/ObjectHead bits + "Take leaves RO view"): kernel objects (ring, domain, contract) start with KernelObject{kind, entries}. A non-present entry's address bits hold the object ptr (entry_with_object / entry_object). Ring = named by its authority pages, domain = its 1 authority page: ring_create / prot_domain_create turn the caller's plain held W 4KB entries into ptr entries; handle = authority address. entries = ptr entries + temporary pins + 1 alive (OBJECT_ALIVE_ENTRY, dropped at teardown end). object_unref: 1 left = kill, 0 = free memory. Take = kernel_give (caller entry cleared, no view). Ptr entries are not plain held memory (leaf_holds false); share copies ring/domain ptr entries (4KB, no W/Present), contract entries not shareable. LinkTable onto a non-present held big entry splits it (children copy it); create returns .NoTable for big entries, lib loops. Ring destroy needs all authority pages (cap == authorityPages), .Busy if in flight. pe_run takes an explicit authority page. Code done 2026-12-05, builds, NOT booted.
      * Known open: kernel package has no tests left (pcid_race_test deleted with the pcid allocator). (b) FIXED: wait_on/ring_wait pin the 8-byte wait addr (refs_take) until wake/kill. (c) firstpe auth access now expects .NotRam (fake page).
      OLD STEPS (superseded by FINAL DESIGN):
      6. Every perm check -> walker: user_copy_in/out, user_range_accessible, user_mapped_range_accessible, user_range_covered, contract HasPerm, ring authority, protdomain_resolve_target, grant_spawn save area, wait_on.
@@ -140,12 +160,6 @@ Purpose: ONE ring SHARED by mutually untrusted programs; kernel mediation makes 
 ## Disk window
 
 - Contract embeds nothing: drop lo/hi, HasPerm on disk fake page (decided 8 math; adam gives). Allow everything nvme allows (any nlb, PRP1 offset, PRP2, lists). No ad-hoc limits.
-
-## PRP lists (option 2, decided)
-
-- Problem: PRP list in caller-writable mem = TOCTOU (rewrite after check -> DMA anywhere). No kernel buffers (user).
-- Option 2: list region (userland mem, caller has no plain W), lists written via ContractMemoryAccess whose rules HasPerm each entry. Same mediation as SQ. No fixed region size. Rules must allow chains.
-- Open: how a program gets region, trusted rules for region (program-written rules could Accept all), ring contract proving PRP2 in caller's region, CONTRACT_ACCESS_MAX 64 raise vs batch, block region writes to in-flight lists.
 
 ## Plan / morale
 

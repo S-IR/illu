@@ -8,15 +8,23 @@ import "pmm"
 import "print"
 
 ContractRules :: struct {
-	r, w:       []syscalls.ContractRule,
-	base, size: u64,
-	entryCount: u64,
-	mem:        PhysRange,
+	using object: KernelObject,
+	r, w:         []syscalls.ContractRule,
+	steps:        u64,
+	base, size:   u64,
+	mem:          PhysRange,
 }
+#assert(offset_of(ContractRules, object) == 0)
 #assert(size_of(ContractRules) <= syscalls.CONTRACT_HEADER_BYTES)
 #assert(syscalls.CONTRACT_HEADER_BYTES % align_of(syscalls.ContractRule) == 0)
 
-syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (info: u64, err: shared.Error) {
+syscall_contract_create :: proc(
+	handle: int,
+	phys, size, descPtr: u64,
+) -> (
+	info: u64,
+	err: shared.Error,
+) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 
@@ -27,6 +35,7 @@ syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (info:
 	if !user_copy_in(caller, desc[:], descPtr) do return 0, .InvalidAddress
 	d := desc[0]
 	if d.rCount == 0 && d.wCount == 0 do return 0, .InvalidRules
+	if d.steps == 0 do return 0, .InvalidRules
 	memSize, sizeOk := syscalls.contract_mem_bytes(d.rCount, d.wCount)
 	if !sizeOk || memSize != d.memSize do return 0, .InvalidRules
 	if ranges_overlap({phys, size}, {d.memPtr, memSize}) do return 0, .InvalidRegion
@@ -40,29 +49,33 @@ syscall_contract_create :: proc(handle: int, phys, size, descPtr: u64) -> (info:
 	need := HoldNeeds{.Ram}
 	if d.wCount > 0 do need += {.Write}
 	if !range_held_NO_LOCK(caller, phys, size, need) do return 0, .NotOwned
-	slots_free_NO_LOCK(target, phys, size, 0) or_return
+	if slotsInfo, slotsErr := slots_free_NO_LOCK(target, phys, size, 0); slotsErr != .None do return slotsInfo, slotsErr
 	kernel_take_check_NO_LOCK(caller, d.memPtr, memSize) or_return
 
 	zero_phys(d.memPtr, memSize)
 	rules := (^ContractRules)(pmm.phys_to_ptr(d.memPtr))
-	all := ([^]syscalls.ContractRule)(pmm.phys_to_ptr(d.memPtr + syscalls.CONTRACT_HEADER_BYTES))[:d.rCount + d.wCount]
+	all := ([^]syscalls.ContractRule)(
+		pmm.phys_to_ptr(d.memPtr + syscalls.CONTRACT_HEADER_BYTES),
+	)[:d.rCount +
+	d.wCount]
 	r, w := all[:d.rCount], all[d.rCount:]
 	if !rules_copy_in_NO_LOCK(caller, r, d.rPtr) || !rules_copy_in_NO_LOCK(caller, w, d.wPtr) do return 0, .InvalidAddress
 	if !contract_validate(r, false) || !contract_validate(w, true) do return 0, .InvalidRules
 
-	kernel_take_NO_LOCK(caller, d.memPtr, memSize, false)
+	kernel_give_NO_LOCK(caller, d.memPtr, memSize)
 	rules^ = {
-		r          = r,
-		w          = w,
-		base       = phys,
-		size       = size,
-		entryCount = size / shared.PAGE_SIZE,
-		mem        = {d.memPtr, memSize},
+		object = {kind = .Contract, entries = size / shared.PAGE_SIZE},
+		r      = r,
+		w      = w,
+		steps  = d.steps,
+		base   = phys,
+		size   = size,
+		mem    = {d.memPtr, memSize},
 	}
 	for page := phys; page < phys + size; page += shared.PAGE_SIZE {
 		slot, _, state := pmm.slot_find(target.pml4, page, 0)
 		assert(state == .Free)
-		slot^ = pmm.entry_contracted(d.memPtr)
+		slot^ = pmm.entry_with_object(d.memPtr)
 	}
 	pmm.refs_take(&kernelState.pmm, phys, size)
 	return 0, .None
@@ -74,13 +87,6 @@ rules_copy_in_NO_LOCK :: proc "contextless" (
 	src: u64,
 ) -> bool {
 	return len(dst) == 0 || user_copy_in_NO_LOCK(domain, dst, src)
-}
-
-contract_entry_drop_NO_LOCK :: proc "contextless" (rulesPhys: u64) {
-	rules := (^ContractRules)(pmm.phys_to_ptr(rulesPhys))
-	print.kassert(rules.entryCount > 0)
-	rules.entryCount -= 1
-	if rules.entryCount == 0 do kernel_release(rules.mem)
 }
 
 syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: shared.Error) {
@@ -104,13 +110,14 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 		if !inRange do return .NotOwned
 		leaf, found := pmm.leaf_find(caller.pml4, dst)
 		if !found do return .NotOwned
-		if rulesPhys := pmm.entry_rules(leaf.slot^); rulesPhys != 0 {
+		if object := pmm.entry_object(leaf.slot^); object != 0 {
+			if object_at(object).kind != .Contract do return .NotOwned
 			last, lastFound := pmm.leaf_find(caller.pml4, end - 1)
-			if !lastFound || pmm.entry_rules(last.slot^) != rulesPhys do return .OutOfBounds
-			rules := (^ContractRules)(pmm.phys_to_ptr(rulesPhys))
+			if !lastFound || pmm.entry_object(last.slot^) != object do return .OutOfBounds
+			rules := (^ContractRules)(object_at(object))
 			ruleset := rules.w if dir == .Write else rules.r
 			if len(ruleset) == 0 do return .Denied
-			if _, ok := contract_run_NO_LOCK(ruleset, slot, dst - rules.base, caller, nil); !ok do return .Denied
+			if _, ok := contract_run_NO_LOCK(ruleset, rules.steps, slot, dst - rules.base, caller, nil, {}); !ok do return .Denied
 		} else {
 			if !leaf_holds(leaf, {}) do return .NotOwned
 			if !range_held_NO_LOCK(caller, dst, bufLen, {}) do return .OutOfBounds
@@ -164,13 +171,20 @@ contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool
 			if rule.imm >= syscalls.CONTRACT_ACCESS_MAX do return false
 		case .Jeq, .Jne, .Jlt, .Jge:
 			if rule.a >= 8 || rule.b >= 8 do return false
-			if rule.imm <= u64(pc) || rule.imm > u64(len(rules)) do return false
+			if rule.imm > u64(len(rules)) do return false
 		case .Accept:
 			if rule.a != 0 || rule.b != 0 || rule.imm != 0 do return false
 		case .HasPermR, .HasPermW:
 			if rule.a >= 8 || rule.b >= 8 || rule.imm != 0 do return false
-		case .Copy, .ListR, .ListW:
-			return false
+		case .ListR, .ListW:
+			if !isWrite do return false
+			if rule.a >= 8 || rule.b >= 8 || rule.imm >= 8 do return false
+		case .Ld64, .StList:
+			if !isWrite do return false
+			if rule.a >= 8 || rule.b >= 8 || rule.imm != 0 do return false
+		case .ListBase:
+			if !isWrite do return false
+			if rule.a >= 8 || rule.b != 0 || rule.imm != 0 do return false
 		case .Pin:
 			if rule.a >= 8 || rule.b >= 8 do return false
 			if rule.imm != 0 do return false
@@ -183,10 +197,12 @@ contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool
 
 contract_run_NO_LOCK :: proc(
 	rules: []syscalls.ContractRule,
+	steps: u64,
 	slot: []u8,
 	dstOffset: u64,
 	domain: ^ProtectionDomain,
 	pins: []PhysRange,
+	list: PhysRange,
 ) -> (
 	used: u32,
 	ok: bool,
@@ -197,7 +213,10 @@ contract_run_NO_LOCK :: proc(
 	r[0] = dstOffset
 	r[1] = u64(len(slot))
 
+	stepsLeft := steps
 	for pc := 0; pc < len(rules); {
+		if stepsLeft == 0 do return used, false
+		stepsLeft -= 1
 		rule := rules[pc]
 		assert(rule.a < 8 && rule.b < 8)
 		next := pc + 1
@@ -262,12 +281,43 @@ contract_run_NO_LOCK :: proc(
 			if !range_held_NO_LOCK(domain, r[rule.a], r[rule.b], need) do return used, false
 		case .Accept:
 			return used, true
-		case .Copy, .ListR, .ListW:
-			unreachable()
+		case .ListR, .ListW:
+			n := r[rule.b]
+			if n > 0 {
+				assert(rule.imm < 8)
+				src := r[rule.a]
+				dst := r[rule.imm]
+				if src % 8 != 0 || dst % 8 != 0 || n > list.size / 8 do return used, false
+				if !range_contains(list, dst) || list.size - (dst - list.phys) < n * 8 do return used, false
+				if !range_held_NO_LOCK(domain, src, n * 8, {.Mapped, .Ram}) do return used, false
+				need := HoldNeeds{.Write} if rule.op == .ListW else {}
+				for i in 0 ..< n {
+					e := intrinsics.volatile_load((^u64)(pmm.phys_to_ptr(src + i * 8)))
+					if e % shared.PAGE_SIZE != 0 do return used, false
+					if !range_held_NO_LOCK(domain, e, shared.PAGE_SIZE, need) do return used, false
+					if used >= u32(len(pins)) do return used, false
+					pmm.refs_take(&kernelState.pmm, e, shared.PAGE_SIZE)
+					pins[used] = {e, shared.PAGE_SIZE}
+					used += 1
+					intrinsics.volatile_store((^u64)(pmm.phys_to_ptr(dst + i * 8)), e)
+				}
+				r[rule.a] = src + n * 8
+				r[rule.imm] = dst + n * 8
+			}
+		case .Ld64:
+			addr := r[rule.b]
+			if addr % 8 != 0 || !range_held_NO_LOCK(domain, addr, 8, {.Mapped, .Ram}) do return used, false
+			r[rule.a] = intrinsics.volatile_load((^u64)(pmm.phys_to_ptr(addr)))
+		case .StList:
+			addr := r[rule.b]
+			if addr % 8 != 0 || !range_contains(list, addr) do return used, false
+			intrinsics.volatile_store((^u64)(pmm.phys_to_ptr(addr)), r[rule.a])
+		case .ListBase:
+			if list.size == 0 do return used, false
+			r[rule.a] = list.phys
 		case:
 			unreachable()
 		}
-		assert(next > pc)
 		pc = next
 	}
 	return used, false

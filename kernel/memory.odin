@@ -11,10 +11,9 @@ import "print"
 
 USER_ADDR_END :: userschedule.SHARED_REGION_BASE
 #assert(USER_ADDR_END == u64(pmm.SHARED_PML4_INDEX) << pmm.PT_SHIFT_PML4)
-SHARE_FLAGS :: lmem.PageFlags{.Present, .Write, .NX, .PWT, .PCD, .KernelObject, .ObjectHead}
+SHARE_FLAGS :: lmem.PageFlags{.Present, .Write, .NX, .PWT, .PCD}
 CLAIM_FLAGS :: lmem.PageFlags{.Present, .Write, .NX}
 CACHE_FLAGS :: lmem.PageFlags{.PWT, .PCD}
-TAKEN_FLAGS :: lmem.PageFlags{.Present, .User, .NX, .KernelObject}
 
 PhysRange :: struct {
 	phys, size: u64,
@@ -24,8 +23,6 @@ HoldNeed :: enum {
 	Write,
 	Mapped,
 	Ram,
-	KernelObject,
-	ObjectHead,
 }
 HoldNeeds :: bit_set[HoldNeed]
 
@@ -60,25 +57,12 @@ leaf_holds :: proc "contextless" (leaf: pmm.Leaf, need: HoldNeeds) -> bool {
 	if .User not_in flags do return false
 	if .Present in flags {
 		if pmm.entry_phys(entry) != leaf.base do return false
-	} else if pmm.entry_rules(entry) != 0 {
+	} else if pmm.entry_object(entry) != 0 {
 		return false
 	}
-	if (.KernelObject in flags) != (.KernelObject in need) do return false
-	if (.ObjectHead in flags) != (.ObjectHead in need) do return false
 	if .Write in need && .Write not_in flags do return false
 	if .Mapped in need && .Present not_in flags do return false
 	return true
-}
-
-kernel_object_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, ptr, size: u64) -> (object: rawptr, ok: bool) {
-	print.kassert(size <= shared.PAGE_SIZE)
-	if ptr % shared.PAGE_SIZE != 0 do return nil, false
-	end, inRange := user_range_end(ptr, size)
-	if !inRange do return nil, false
-	leaf, found := pmm.leaf_find(domain.pml4, ptr)
-	if !found || !leaf_holds(leaf, {.Mapped, .KernelObject, .ObjectHead}) do return nil, false
-	if end > leaf.base + pmm.leaf_bytes(leaf) do return nil, false
-	return pmm.phys_to_ptr(ptr), true
 }
 
 range_held_NO_LOCK :: proc "contextless" (
@@ -94,29 +78,6 @@ range_held_NO_LOCK :: proc "contextless" (
 		at = leaf.base + pmm.leaf_bytes(leaf)
 	}
 	return .Ram not_in need || pmm.range_is_ram(&kernelState.pmm, addr, size)
-}
-
-range_held_pages_NO_LOCK :: proc "contextless" (
-	domain: ^ProtectionDomain,
-	addr, pages: u64,
-	need: HoldNeeds,
-) -> (
-	held: u64,
-) {
-	print.kassert(addr % shared.PAGE_SIZE == 0)
-	end, ok := user_range_end(addr, pages * shared.PAGE_SIZE)
-	print.kassert(ok)
-	for at := addr; at < end; {
-		leaf, found := pmm.leaf_find(domain.pml4, at)
-		if !found {
-			at += shared.PAGE_SIZE
-			continue
-		}
-		leafEnd := min(leaf.base + pmm.leaf_bytes(leaf), end)
-		if leaf_holds(leaf, need) do held += (leafEnd - at) / shared.PAGE_SIZE
-		at = leafEnd
-	}
-	return held
 }
 
 user_copy_in_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, dst: []$T, src: u64) -> bool {
@@ -166,17 +127,6 @@ kernel_take_check_NO_LOCK :: proc "contextless" (caller: ^ProtectionDomain, phys
 	return .None
 }
 
-kernel_take_NO_LOCK :: proc "contextless" (caller: ^ProtectionDomain, phys, size: u64, head: bool) {
-	print.kassert(kernel_take_check_NO_LOCK(caller, phys, size) == .None)
-	for page := phys; page < phys + size; page += shared.PAGE_SIZE {
-		leaf, found := pmm.leaf_find(caller.pml4, page)
-		print.kassert(found && leaf.level == 0)
-		flags := TAKEN_FLAGS + {.ObjectHead} if head && page == phys else TAKEN_FLAGS
-		leaf.slot^ = pmm.entry_present(page, 0, flags)
-	}
-	pmm.refs_take(&kernelState.pmm, phys, size)
-}
-
 kernel_give_NO_LOCK :: proc "contextless" (caller: ^ProtectionDomain, phys, size: u64) {
 	print.kassert(kernel_take_check_NO_LOCK(caller, phys, size) == .None)
 	for page := phys; page < phys + size; page += shared.PAGE_SIZE {
@@ -217,7 +167,7 @@ slots_free_NO_LOCK :: proc "contextless" (
 	return 0, .None
 }
 
-entries_write_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, r: syscalls.MemRegion) {
+entries_write_NO_LOCK :: proc "contextless" (domain, source: ^ProtectionDomain, r: syscalls.MemRegion) {
 	level := pmm.page_size_level(r.pageSize)
 	bytes := pmm.level_bytes(level)
 	print.kassert(r.flags <= SHARE_FLAGS)
@@ -226,8 +176,16 @@ entries_write_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, r: sysca
 		print.kassert(state == .Free)
 		if .Present in r.flags {
 			slot^ = pmm.entry_present(r.phys + offset, level, r.flags + {.User})
-		} else {
-			slot^ = pmm.entry_held(r.flags)
+			continue
+		}
+		slot^ = pmm.entry_held(r.flags)
+		if source == nil do continue
+		sourceLeaf, found := pmm.leaf_find(source.pml4, r.phys + offset)
+		print.kassert(found)
+		if object := pmm.entry_object(sourceLeaf.slot^); object != 0 {
+			print.kassert(level == 0 && sourceLeaf.level == 0)
+			slot^ = sourceLeaf.slot^
+			object_ref(object, 1)
 		}
 	}
 }
@@ -251,8 +209,6 @@ pages_region_valid :: proc "contextless" (r: syscalls.MemRegion) -> bool {
 
 share_region_valid :: proc "contextless" (r: syscalls.MemRegion) -> bool {
 	if !pages_region_valid(r) || r.flags - SHARE_FLAGS != {} do return false
-	if .KernelObject in r.flags && (.Present not_in r.flags || .Write in r.flags) do return false
-	if .ObjectHead in r.flags && (.KernelObject not_in r.flags || r.pageSize != ._4KB) do return false
 	if .Present not_in r.flags do return r.logical == r.phys
 	return r.phys + r.size <= kernelState.fakeStart
 }
@@ -261,10 +217,14 @@ share_source_held_NO_LOCK :: proc "contextless" (caller: ^ProtectionDomain, r: s
 	end := r.phys + r.size
 	for at := r.phys; at < end; {
 		leaf, found := pmm.leaf_find(caller.pml4, at)
-		need: HoldNeeds
-		if .KernelObject in r.flags do need += {.KernelObject}
-		if .ObjectHead in r.flags do need += {.ObjectHead}
-		if !found || !leaf_holds(leaf, need) do return false
+		if !found do return false
+		if object := pmm.entry_object(leaf.slot^); object != 0 {
+			if object_at(object).kind == .Contract do return false
+			if .Present in r.flags || .Write in r.flags || r.pageSize != ._4KB do return false
+			at += shared.PAGE_SIZE
+			continue
+		}
+		if !leaf_holds(leaf, {}) do return false
 		flags := pmm.entry_flags(leaf.slot^)
 		if .Write in r.flags && .Write not_in flags do return false
 		if .NX in flags && .NX not_in r.flags do return false
@@ -289,7 +249,7 @@ edit_share_NO_LOCK :: proc "contextless" (
 		if err != .None do return info, err
 	}
 	for r in regions {
-		entries_write_NO_LOCK(target, r)
+		entries_write_NO_LOCK(target, caller, r)
 		pmm.refs_take(&kernelState.pmm, r.phys, r.size)
 	}
 	return 0, .None
@@ -320,7 +280,7 @@ edit_claim_NO_LOCK :: proc "contextless" (
 	}
 	for r in regions {
 		zero_phys(r.phys, r.size)
-		entries_write_NO_LOCK(target, r)
+		entries_write_NO_LOCK(target, nil, r)
 	}
 	return 0, .None
 }
@@ -345,11 +305,11 @@ edit_link_NO_LOCK :: proc "contextless" (
 	if !regions_disjoint(regions, .LinkTable) do return 0, .InvalidRegion
 	for r in regions {
 		tableLevel, _ := link_region_level(r)
-		_, missing, state := pmm.slot_find(target.pml4, r.logical, tableLevel + 1)
+		slot, missing, state := pmm.slot_find(target.pml4, r.logical, tableLevel + 1)
 		switch state {
 		case .Free:
 		case .Occupied:
-			return 0, .AddressInUse
+			if slot == nil || !entry_splittable(slot^) do return 0, .AddressInUse
 		case .NoTable:
 			return missing_table_info(r.logical, missing), .NoTable
 		}
@@ -357,30 +317,46 @@ edit_link_NO_LOCK :: proc "contextless" (
 	}
 	for r in regions {
 		tableLevel, _ := link_region_level(r)
-		zero_phys(r.phys, shared.PAGE_SIZE)
-		kernel_take_NO_LOCK(caller, r.phys, shared.PAGE_SIZE, false)
 		slot, _, state := pmm.slot_find(target.pml4, r.logical, tableLevel + 1)
-		print.kassert(state == .Free)
+		print.kassert(state == .Free || (state == .Occupied && entry_splittable(slot^)))
+		kernel_give_NO_LOCK(caller, r.phys, shared.PAGE_SIZE)
+		children := ([^]u64)(pmm.phys_to_ptr(r.phys))[:pmm.PT_ENTRIES]
+		for &child in children do child = slot^
 		slot^ = pmm.table_entry(r.phys, true)
 	}
 	return 0, .None
 }
 
+entry_splittable :: proc "contextless" (entry: u64) -> bool {
+	flags := pmm.entry_flags(entry)
+	return entry != 0 && .Present not_in flags && .User in flags && pmm.entry_object(entry) == 0
+}
+
 ReleasedRange :: struct {
-	phys, size: u64,
-	head:       bool,
+	phys, size:          u64,
+	object, objectCount: u64,
 }
 
 released_append :: proc "contextless" (released: []ReleasedRange, count: int, r: ReleasedRange) -> (newCount: int, ok: bool) {
-	print.kassert(!r.head || r.size == shared.PAGE_SIZE)
-	last := count - 1
-	if count > 0 && !r.head && !released[last].head && released[last].phys + released[last].size == r.phys {
-		released[count - 1].size += r.size
-		return count, true
+	print.kassert((r.object == 0) == (r.objectCount == 0))
+	if count > 0 {
+		last := &released[count - 1]
+		if last.object == r.object && last.phys + last.size == r.phys {
+			last.size += r.size
+			last.objectCount += r.objectCount
+			return count, true
+		}
 	}
 	if count == len(released) do return count, false
 	released[count] = r
 	return count + 1, true
+}
+
+released_free :: proc(released: []ReleasedRange, dead: ^^ProtectionDomain) {
+	for r in released {
+		pmm.refs_release(&kernelState.pmm, r.phys, r.size)
+		if r.object != 0 do object_unref(r.object, r.objectCount, dead)
+	}
 }
 
 edit_delete_NO_LOCK :: proc "contextless" (
@@ -408,9 +384,9 @@ edit_delete_NO_LOCK :: proc "contextless" (
 			bytes := pmm.leaf_bytes(leaf)
 			if leaf.base != at || at + bytes > end || .User not_in flags do return 0, 0, .InvalidRegion
 			phys := pmm.entry_phys(leaf.slot^) if .Present in flags else leaf.base
+			object := pmm.entry_object(leaf.slot^)
 			ok: bool
-			head := .ObjectHead in flags && .Present in flags
-			count, ok = released_append(released, count, {phys, bytes, head})
+			count, ok = released_append(released, count, {phys, bytes, object, 1 if object != 0 else 0})
 			if !ok do return 0, 0, .InvalidRegion
 			at += bytes
 		}
@@ -422,9 +398,7 @@ edit_delete_NO_LOCK :: proc "contextless" (
 		for at := r.logical; at < end; {
 			leaf, found := pmm.leaf_find(target.pml4, at)
 			print.kassert(found)
-			entry := leaf.slot^
-			if .Present in pmm.entry_flags(entry) do mapped = true
-			if rules := pmm.entry_rules(entry); rules != 0 do contract_entry_drop_NO_LOCK(rules)
+			if .Present in pmm.entry_flags(leaf.slot^) do mapped = true
 			leaf.slot^ = 0
 			at += pmm.leaf_bytes(leaf)
 		}
@@ -447,17 +421,12 @@ entry_release :: proc(domain: ^ProtectionDomain, entry: u64, level: int, base: u
 	if pmm.entry_is_leaf(entry, level) {
 		if .User not_in flags do return
 		bytes := pmm.level_bytes(level)
-		if .Present in flags && .ObjectHead in flags {
-			print.kassert(level == 0)
-			object_view_release(pmm.entry_phys(entry), dead)
-			return
-		}
 		if .Present in flags {
 			pmm.refs_release(&kernelState.pmm, pmm.entry_phys(entry), bytes)
 			return
 		}
-		if rules := pmm.entry_rules(entry); rules != 0 do contract_entry_drop_NO_LOCK(rules)
 		pmm.refs_release(&kernelState.pmm, base, bytes)
+		if object := pmm.entry_object(entry); object != 0 do object_unref(object, 1, dead)
 		return
 	}
 	table := ([^]u64)(pmm.phys_to_ptr(pmm.entry_phys(entry)))

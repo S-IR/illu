@@ -27,22 +27,24 @@ syscalls:
   empty rule set = that direction denied. dst+len checked against the resource bounds.
 - no max rule count: only check count * 16 overflow. kernel memory quota is a general later problem (resources, grants, sleepers grow too).
 
-engine: 8 u64 registers (r0 = dst offset, r1 = len preloaded), pc forward only, off the end = deny. not turing complete on purpose.
+engine: 8 u64 registers (r0 = dst offset, r1 = len preloaded), off the end = deny. jumps any direction; step budget per run set by the contract author (ContractDesc.steps / RingDesc.steps, 0 invalid), out of steps = deny. always halts, not turing complete.
 ContractRule :: {imm: u64, op: ContractOp (u8), a, b: u8} = 16 bytes. a/b are register indices < 8.
 ops:
 	Load8/16/32/64  r[a] = LE bytes of the access copy at imm. write rules only. imm + width <= len at runtime.
 	Store64         copy at imm = r[a]. write rules only.
 	Imm             r[a] = imm
 	Add Sub Shl Shr And   r[a] op= r[b]. add overflow / sub underflow / shl bits lost or r[b] >= 64 -> deny.
-	Jeq Jne Jlt Jge unsigned cmp r[a], r[b] -> pc = imm. imm > pc, imm <= len(rules) (== len = deny). Jle/Jgt = swap a b.
+	Jeq Jne Jlt Jge unsigned cmp r[a], r[b] -> pc = imm. imm <= len(rules) (== len = deny). Jle/Jgt = swap a b.
 	Accept
 	HasPermR/W      submitter holds R/W on [r[a], r[a]+r[b])
 	Pin             pin [r[a], r[a]+r[b]) (must be accessible). one underlay ref per covered resource. ContractMemoryAccess: always deny.
-	Copy            user [r[a], +r[b]) -> kernel buffer imm, pin, r[a] = buffer phys. buffers NOT designed yet.
-	ListR/W         buffer r[a], r[b] entries, stride imm (8..PAGE_SIZE). implicit r6 = entry len, r7 = chain period (0 none).
-	                entry addr % len != 0 -> deny. count > maxListEntries (from MDTS) -> deny.
+	ListR/W         copy r[b] page addrs from caller r[a] to slot list addr r[imm] (both qword aligned), each page aligned, HasPerm R/W + Pin. r[a], r[imm] += n*8. n = 0 no-op. write rules only.
+	Ld64            r[a] = caller qword at r[b] (8 aligned, held R, RAM). write rules only.
+	StList          slot list qword at r[b] = r[a] (8 aligned, inside slot list). write rules only.
+	ListBase        r[a] = slot list phys. write rules only.
+kernel knows no list formats: nvme PRP chain walk lives in lib/nvme/contract.odin.
 no Bswap / Deliver yet (no big endian device, rx later). unused fields must be 0 (validate).
-nvme: no transfer cap besides MDTS. PRP2 = unused / second page / list (Copy + List).
+nvme: no transfer cap besides MDTS. PRP2 = unused / second page / list (contract loop: ListR/W runs + Ld64 src links + StList dst links).
 
 what the kernel guarantees (not device correctness):
 - contract author gains nothing: can only attach to memory it holds, and owning a dma device without iommu = all ram anyway.
@@ -57,7 +59,6 @@ PINS (loans)
 - Delete / domain destroy never .Busy for pins: the domain's view goes away, the pages stay alive until unpin.
 - revoke is not instant for in-flight IO: adam must see a range unpinned before regranting it (pin visibility, claude-memory.md). delete + fresh alloc is always safe.
 - disk windows pin the same way (Pin on the disk range).
-- Copy buffers live per in-flight slot until reap (device reads them).
 - hung device: pins stuck until adam resets the controller.
 
 ATTACH POINTS
@@ -98,7 +99,7 @@ nvme (ring, TailDoorbell, CQ completion with CID token):
 - fuse/psdt = 0 (no fused, no SGL). MPTR = 0. NSID fixed.
 - disk range: slba<<bs + DISK_BASE, (nlb+1)<<bs. read needs disk R + ram W, write the reverse.
 - PRP1: page of (prp1 &~ (P-1)). PRP2: unused / second page / PRP list.
-- PRP list: count = ((prp1 & (P-1)) + total + P-1) >> log2(P) - 1. Copy list, List stride 8 len P, Store prp2 = copy.
+- PRP list: count = ((prp1 & (P-1)) + total + P-1) >> log2(P) - 1. contract walks the chain (ListR/W, Ld64, StList), Store prp2 = slot list phys. listPages + pins from maxTransfer.
 - MDTS caps transfer. list chains: List chainEvery = 512 (P / 8), maxListEntries from MDTS (MDTS 0 = adam picks the bound, flagged software limit).
 
 ahci (ring, SlotBit on PxCI, completion = PxCI bit clear):

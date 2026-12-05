@@ -12,6 +12,7 @@ nvme_rings_destroy :: proc(dev: ^nvme.Device, rings: ^diskhelpers.NvmeRings) -> 
 	for &r in rings.v {
 		if r == {} do continue
 		syscalls.syscall_ring_destroy_userspace(r.handle) or_return
+		syscalls.mem_free_userspace(u64(r.handle), u64(r.info.depth - 1) * shared.PAGE_SIZE) or_return
 		nvme.queue_pair_destroy(dev, r.info) or_return
 		r = {}
 	}
@@ -24,7 +25,7 @@ nvme_rings_destroy :: proc(dev: ^nvme.Device, rings: ^diskhelpers.NvmeRings) -> 
 
 nvme_rings_create :: proc(
 	dev: ^nvme.Device,
-	blockCount: u64,
+	diskBase, blockCount: u64,
 ) -> (
 	rings: diskhelpers.NvmeRings,
 	err: shared.Error,
@@ -46,14 +47,14 @@ nvme_rings_create :: proc(
 	rings.v, aErr = make([]diskhelpers.NvmeRing, n)
 	if aErr != .None do return rings, .OutOfMemory
 
-	rules := nvme.contract_rules(dev.nsid, dev.lbaSize, 0, blockCount)
+	rules, steps := nvme.contract_rules(dev.nsid, dev.lbaSize, diskBase, blockCount, dev.maxTransfer)
 
 	for i in 0 ..< n {
 		info, qErr := nvme.queue_pair_create(dev, NVME_MSIX_ROW)
 		if qErr == .NvmeIoQueuesExhausted && i > 0 do break
 		if qErr != .None do return rings, qErr
 		authority := ring_authority(rings, i, authorityPages)
-		desc := nvme.ring_desc(info, authority, authorityPages, rules.rules[:rules.count], 1)
+		desc := nvme.ring_desc(info, authority, authorityPages, rules[:], steps)
 		handle, cErr := syscalls.syscall_ring_create_userspace(&desc)
 		if cErr != .None {
 			dErr := nvme.queue_pair_destroy(dev, info)
@@ -74,26 +75,19 @@ nvme_rings_grant :: proc(rings: diskhelpers.NvmeRings, child: int, slots: []u64)
 		assert(ring != {})
 		authorityPages := u64(ring.info.depth - 1)
 		assert(slot <= authorityPages)
-		if count + 2 > len(buf) {
+		if count == len(buf) {
 			syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Share) or_return
 			count = 0
 		}
 		authority := ring_authority(rings, i, authorityPages)
+		assert(u64(ring.handle) == authority)
 		buf[count] = {
 			phys     = authority,
 			logical  = authority,
 			size     = slot * shared.PAGE_SIZE,
 			pageSize = ._4KB,
-			flags    = {.Write},
 		}
-		buf[count + 1] = {
-			phys     = u64(ring.handle),
-			logical  = u64(ring.handle),
-			size     = shared.PAGE_SIZE,
-			pageSize = ._4KB,
-			flags    = {.Present, .NX, .KernelObject, .ObjectHead},
-		}
-		count += 2
+		count += 1
 
 	}
 	if count > 0 do syscalls.syscall_prot_domain_edit_userspace(child, buf[:count], .Share) or_return

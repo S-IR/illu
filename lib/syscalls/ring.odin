@@ -22,35 +22,46 @@ RingDesc :: struct {
 	authorityPages: u64,
 	rulesPtr:       u64,
 	rulesCount:     u64,
+	steps:          u64,
 	pinsPerEntry:   u64,
+	listPages:      u64,
 	memPtr:         u64,
 	memSize:        u64,
 }
 
 RingMemLayout :: struct {
-	slots, tokens, pins, rules, bytes: u64,
+	slots, tokens, pins, rules, lists, bytes: u64,
 }
 
-ring_mem_layout :: proc "contextless" (depth, pinsPerEntry, rulesCount: u64) -> (l: RingMemLayout, ok: bool) {
+ring_mem_layout :: proc "contextless" (
+	depth, pinsPerEntry, rulesCount, listPages: u64,
+) -> (
+	l: RingMemLayout,
+	ok: bool,
+) {
 	slotBytes, slotOverflow := intrinsics.overflow_mul(depth, RING_SLOT_BYTES)
 	pinCount, pinCountOverflow := intrinsics.overflow_mul(depth, pinsPerEntry)
 	pinBytes, pinOverflow := intrinsics.overflow_mul(pinCount, RING_PIN_BYTES)
 	ruleBytes, ruleOverflow := intrinsics.overflow_mul(rulesCount, size_of(ContractRule))
 	tokenBytes, tokenOverflow := intrinsics.overflow_mul(depth, size_of(u16))
-	if slotOverflow || pinCountOverflow || pinOverflow || ruleOverflow || tokenOverflow do return {}, false
+	listPageCount, listPageCountOverflow := intrinsics.overflow_mul(depth, listPages)
+	listBytes, listOverflow := intrinsics.overflow_mul(listPageCount, shared.PAGE_SIZE)
+	if slotOverflow || pinCountOverflow || pinOverflow || ruleOverflow || tokenOverflow || listPageCountOverflow || listOverflow do return {}, false
 
 	l.slots = RING_HEADER_BYTES
 	tokensEnd: u64
 	rulesEnd: u64
-	addOverflow: [5]bool
+	addOverflow: [6]bool
 	l.tokens, addOverflow[0] = intrinsics.overflow_add(l.slots, slotBytes)
 	tokensEnd, addOverflow[1] = intrinsics.overflow_add(l.tokens, tokenBytes + RING_PIN_BYTES - 1)
 	l.pins = tokensEnd / RING_PIN_BYTES * RING_PIN_BYTES
 	l.rules, addOverflow[2] = intrinsics.overflow_add(l.pins, pinBytes)
 	rulesEnd, addOverflow[3] = intrinsics.overflow_add(l.rules, ruleBytes)
-	l.bytes, addOverflow[4] = intrinsics.overflow_add(rulesEnd, shared.PAGE_SIZE - 1)
+	l.lists, addOverflow[4] = intrinsics.overflow_add(rulesEnd, shared.PAGE_SIZE - 1)
+	l.lists = l.lists / shared.PAGE_SIZE * shared.PAGE_SIZE
+	l.bytes, addOverflow[5] = intrinsics.overflow_add(l.lists, listBytes)
 	for o in addOverflow do if o do return {}, false
-	l.bytes = l.bytes / shared.PAGE_SIZE * shared.PAGE_SIZE
+	assert_contextless(l.bytes % shared.PAGE_SIZE == 0)
 	return l, true
 }
 
@@ -67,17 +78,24 @@ when !ODIN_TEST && !KERNEL_BUILD {
 		handle: int,
 		err: shared.Error,
 	) {
-		layout, ok := ring_mem_layout(desc.sq.depth, desc.pinsPerEntry, desc.rulesCount)
+		layout, ok := ring_mem_layout(desc.sq.depth, desc.pinsPerEntry, desc.rulesCount, desc.listPages)
 		if !ok do return 0, .InvalidRing
 		mem := kernel_pages_alloc_userspace(layout.bytes / shared.PAGE_SIZE) or_return
 		desc.memPtr = mem
 		desc.memSize = layout.bytes
-		rawErr, rawHandle := syscall_ring_create(u64(uintptr(desc)))
-		if shared.Error(rawErr) != .None {
+		for {
+			rawErr, rawInfo := syscall_ring_create(u64(uintptr(desc)))
+			err = shared.Error(rawErr)
+			if err == .None do return int(desc.authority), .None
+			if err == .NoTable {
+				addr, level := missing_table_decode(rawInfo)
+				err = table_link_userspace(max(int), addr, level)
+				if err == .None do continue
+			}
 			freeErr := mem_free_userspace(mem, layout.bytes)
 			assert_contextless(freeErr == .None)
+			return -1, err
 		}
-		return rawHandle, shared.Error(rawErr)
 	}
 
 	syscall_ring_submit_userspace :: proc "contextless" (
@@ -124,10 +142,6 @@ when !ODIN_TEST && !KERNEL_BUILD {
 	}
 
 	syscall_ring_destroy_userspace :: proc "contextless" (handle: int) -> shared.Error {
-		rawErr, memBytes := syscall_ring_destroy(handle)
-		if shared.Error(rawErr) != .None do return shared.Error(rawErr)
-		viewErr := mem_free_userspace(u64(handle), memBytes)
-		assert_contextless(viewErr == .None)
-		return .None
+		return shared.Error(syscall_ring_destroy(handle))
 	}
 }

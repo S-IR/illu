@@ -22,10 +22,12 @@ ContractOp :: enum u8 {
 	Accept,
 	HasPermR,
 	HasPermW,
-	Copy,
 	ListR,
 	ListW,
 	Pin,
+	Ld64,
+	StList,
+	ListBase,
 }
 
 ContractRule :: struct {
@@ -37,6 +39,7 @@ ContractRule :: struct {
 
 ContractDesc :: struct {
 	rPtr, rCount, wPtr, wCount: u64,
+	steps:                      u64,
 	memPtr, memSize:            u64,
 }
 ContractAccessDir :: enum u64 {
@@ -58,29 +61,33 @@ when !ODIN_TEST {
 			handle: int,
 			phys, size: u64,
 			rRules, wRules: []ContractRule,
+			steps: u64,
 		) -> (
 			err: shared.Error,
 		) {
 			memSize, sizeOk := contract_mem_bytes(u64(len(rRules)), u64(len(wRules)))
 			if !sizeOk do return .InvalidRules
 			mem := kernel_pages_alloc_userspace(memSize / shared.PAGE_SIZE) or_return
-			defer {
-				viewErr := mem_free_userspace(mem, memSize)
-				assert_contextless(viewErr == .None)
+			defer if err != .None {
+				freeErr := mem_free_userspace(mem, memSize)
+				assert_contextless(freeErr == .None)
 			}
 			desc := ContractDesc {
 				rPtr    = u64(uintptr(raw_data(rRules))),
 				rCount  = u64(len(rRules)),
 				wPtr    = u64(uintptr(raw_data(wRules))),
 				wCount  = u64(len(wRules)),
+				steps   = steps,
 				memPtr  = mem,
 				memSize = memSize,
 			}
 			for {
 				rawErr, info := syscall_contract_create(transmute(u64)handle, phys, size, u64(uintptr(&desc)))
-				if shared.Error(rawErr) != .NoTable do return shared.Error(rawErr)
+				err = shared.Error(rawErr)
+				if err != .NoTable do return err
 				addr, level := missing_table_decode(info)
-				table_link_userspace(handle, addr, level) or_return
+				err = table_link_userspace(handle, addr, level)
+				if err != .None do return err
 			}
 		}
 

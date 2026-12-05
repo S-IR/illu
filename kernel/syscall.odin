@@ -29,8 +29,8 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 
 	switch syscalls.Syscall(nr) {
 	case .ProtDomainCreate:
-		handle, err := syscall_prot_domain_create(a1, a2, a3)
-		return u64(err), transmute(u64)handle
+		info, err := syscall_prot_domain_create(a1, a2, a3)
+		return u64(err), info
 	case .ProtDomainEdit:
 		info, err := syscall_prot_domain_edit(transmute(int)a1, a2, a3, a4)
 		return u64(err), info
@@ -53,8 +53,8 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		return u64(syscall_contract_memory_access(a1, a2, a3, a4)), 0
 
 	case .RingCreate:
-		handle, err := syscall_ring_create(a1)
-		return u64(err), transmute(u64)handle
+		info, err := syscall_ring_create(a1)
+		return u64(err), info
 	case .RingSubmit:
 		accepted, err := syscall_ring_submit(transmute(int)a1, a2, a3, a4)
 		return u64(err), accepted
@@ -62,8 +62,7 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		finished, err := syscall_ring_reap(transmute(int)a1, a2, a3, a4)
 		return u64(err), finished
 	case .RingDestroy:
-		memBytes, err := syscall_ring_destroy(transmute(int)a1)
-		return u64(err), memBytes
+		return u64(syscall_ring_destroy(transmute(int)a1)), 0
 	case .RingWait:
 		return u64(syscall_ring_wait(transmute(int)a1, a2)), 0
 	case .GrantQueueGrow:

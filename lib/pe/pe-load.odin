@@ -75,21 +75,14 @@ pe_run :: proc(
 	entryRva: u32,
 	cpu: u32,
 	weight: u64,
+	authority: u64,
 ) -> (
 	handle: int = -1,
 	err: PeRunError,
 ) {
 	if entryRva == 0 do return handle, .NoEntryPoint
 
-	authority: u64
-	for region in bc.image.regions {
-		if .Write in region.flags {
-			authority = region.logical
-			break
-		}
-	}
-	if authority == 0 do return handle, .DomainCreateFailed
-	assert(authority % shared.PAGE_SIZE == 0)
+	assert(authority != 0 && authority % shared.PAGE_SIZE == 0)
 
 	createErr: shared.Error
 	handle, createErr = syscalls.syscall_prot_domain_create_userspace(authority)
