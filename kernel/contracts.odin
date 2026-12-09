@@ -40,7 +40,7 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 		}
 
 
-		ptr := pmm.phys_to_ptr(dst)
+		ptr := pmm.phys_to_ptr(&kernelState.pmm, dst)
 		switch dir {
 		case .Write:
 			switch bufLen {

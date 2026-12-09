@@ -30,7 +30,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 
 	pd, dErr := protdomain_new(writablePtrByAdam)
 	print.kensure(dErr == nil, "adam_init: ProtectionDomain alloc failed")
-	pcies := pmm.phys_to_slice(pciesPhys)
+	pcies := pmm.phys_to_slice(&kernelState.pmm, pciesPhys)
 
 	for seg in adamImg.segments {
 		flags := lmem.PageFlags{.Present, .User, .NX}
@@ -120,7 +120,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 		USER_DATA_FLAGS,
 	)
 
-	area := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(saveAreaPhys))
+	area := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, saveAreaPhys))
 	userschedule.save_area_init(area, adamImg.entry, stackTop)
 	area.rdi = u64(syscalls.SchedulerEnterReason.Start)
 	area.rsi = u64(uintptr(raw_data(pciesPhys)))

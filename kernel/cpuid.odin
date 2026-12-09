@@ -25,7 +25,6 @@ IA32_ARCH_CAPABILITIES_MSR :: u32(0x10A)
 ARCH_CAPABILITIES_CPUID_BIT :: u32(29)
 RDCL_NO_BIT :: u64(0)
 
-cpuMeltdownVulnerable: bool
 
 // Meltdown/RDCL is a silicon bug, mostly Intel, roughly 1995-2018 designs.
 // AMD was never affected by the classic variant. Newer CPUs report their own
@@ -75,7 +74,6 @@ ArchCapabilities :: bit_set[ArchCapability;u64]
 
 @(export, link_name = "kernel_cpu_needs_verw")
 cpuNeedsVerw: bool
-cpuHasSSBD: bool
 
 cpuid_init_speculation_mitigations :: proc() {
 	vendor: ah.CPUIDResult
@@ -84,7 +82,7 @@ cpuid_init_speculation_mitigations :: proc() {
 
 	extFeatures: ah.CPUIDResult
 	ah.cpuid_asm(.STRUCTURED_EXTENDED_FEATURES, 0, &extFeatures)
-	cpuHasSSBD = (extFeatures.edx >> SSBD_CPUID_BIT) & 1 == 1
+	kernelState.cpuHasSSBD = (extFeatures.edx >> SSBD_CPUID_BIT) & 1 == 1
 
 	hasMdClear := (extFeatures.edx >> MD_CLEAR_CPUID_BIT) & 1 == 1
 	if !hasMdClear do return
@@ -103,27 +101,26 @@ cpuid_init_speculation_mitigations :: proc() {
 }
 
 cpu_enable_ssbd :: proc "contextless" () {
-	if !cpuHasSSBD do return
+	if !kernelState.cpuHasSSBD do return
 	ah.wrmsr_asm(
 		IA32_SPEC_CTRL_MSR,
 		ah.rdmsr_asm(IA32_SPEC_CTRL_MSR) | (u64(1) << SSBD_SPEC_CTRL_BIT),
 	)
 }
 
-cpuHasPCID: bool
 
 cpuid_init_pcid :: proc() {
 	r: ah.CPUIDResult
 	ah.cpuid_asm(.FEATURE_INFO, 0, &r)
-	cpuHasPCID = (r.ecx >> 17) & 1 == 1
+	kernelState.cpuHasPCID = (r.ecx >> 17) & 1 == 1
 }
 
 
 CR4_PCIDE_BIT :: u64(1) << 17
 
 cpuid_enable_pcid :: proc "contextless" () {
-	if !cpuHasPCID do return
-	print.kassert(ah.read_cr3() & 0xFFF == 0, "cpuid_enable_pcid: CR3 already has a PCID tag")
+	if !kernelState.cpuHasPCID do return
+	assert_contextless(ah.read_cr3() & 0xFFF == 0)
 	ah.write_cr4(ah.read_cr4() | CR4_PCIDE_BIT)
 }
 
@@ -215,7 +212,7 @@ cpuid_init_xsave :: proc() {
 }
 
 cpu_enable_xsave :: proc() {
-	print.kassert(xsaveMask & (XSTATE_X87 | XSTATE_SSE) == XSTATE_X87 | XSTATE_SSE)
+	assert(xsaveMask & (XSTATE_X87 | XSTATE_SSE) == XSTATE_X87 | XSTATE_SSE)
 	ah.write_cr4(ah.read_cr4() | CR4_OSXSAVE_BIT)
 	ah.xsetbv_asm(0, xsaveMask)
 	sizes: ah.CPUIDResult

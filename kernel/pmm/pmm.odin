@@ -9,14 +9,22 @@ import "../print"
 import "core:mem"
 import "core:slice"
 PMM :: struct #all_or_none {
-	refs:               []u32,
-	totalPages:         u64,
-	earlyAllocNextPage: u64,
+	refs:              []u32,
+	totalPages:        u64,
+	bootAllocNextPage: u64,
+	kernelPML4:        u64,
+	kernelImg:         elf.ElfImage,
+	kernelGlobalFlag:  lmem.PageFlags,
+	pages1GB:          bool,
+	entryRegionNext:   u64,
+	directMapBase:     u64,
+	runPhys, runBytes: u64,
 }
 TRAMPOLINE_PHYS :: u64(0x8000)
 REFS_NOT_RAM :: max(u32)
+DIRECT_MAP_LIMIT :: KERNEL_ENTRY_REGION - KERNEL_DIRECT_MAP
 
-men_init :: proc(
+mem_init :: proc(
 	p: ^PMM,
 	memoryMap: [^]uefi.EFI_MEMORY_DESCRIPTOR,
 	memoryMapSize: u64,
@@ -24,6 +32,7 @@ men_init :: proc(
 	kernelImg: elf.ElfImage,
 	adamImg: elf.ElfImage,
 	reserved: [][]byte,
+	kernelBytes: u64,
 	globalKernel: bool,
 	has1GBPages: bool,
 ) {
@@ -38,9 +47,10 @@ men_init :: proc(
 	trampolineUsable := false
 	for i in 0 ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
-		end := desc.PhysicalStart + desc.NumberOfPages * shared.PAGE_SIZE
 		if desc.Type == .ConventionalMemory do haveConventional = true
-		if TRAMPOLINE_PHYS >= desc.PhysicalStart && TRAMPOLINE_PHYS < end {
+		trampolinePage := TRAMPOLINE_PHYS / shared.PAGE_SIZE
+		startPage := desc.PhysicalStart / shared.PAGE_SIZE
+		if trampolinePage >= startPage && trampolinePage - startPage < desc.NumberOfPages {
 			#partial switch desc.Type {
 			case .ConventionalMemory,
 			     .BootServicesCode,
@@ -51,30 +61,49 @@ men_init :: proc(
 			}
 		}
 		if !is_good_ram(desc.Type) do continue
+		print.kensure(
+			desc.PhysicalStart <= DIRECT_MAP_LIMIT &&
+			desc.NumberOfPages <= (DIRECT_MAP_LIMIT - desc.PhysicalStart) / shared.PAGE_SIZE,
+			"mem_init: ram descriptor beyond the direct map",
+		)
+		end := desc.PhysicalStart + desc.NumberOfPages * shared.PAGE_SIZE
 		if end / shared.PAGE_SIZE > totalPages do totalPages = end / shared.PAGE_SIZE
 	}
 	print.kensure(haveConventional && totalPages != 0, "no conventional memory found")
 	print.kensure(trampolineUsable, "pmm: trampoline page is not free ram")
 
-	refsAddr: u64 = 0
-	refsDesc: ^uefi.EFI_MEMORY_DESCRIPTOR
-	refsPagesNeeded := pages_needed(totalPages * size_of(u32))
+	runAddr: u64 = 0
+	runDesc: ^uefi.EFI_MEMORY_DESCRIPTOR
+
+	refsBytes := totalPages * size_of(p.refs[0])
+	runBytes := u64(mem.align_forward_uint(uint(kernelBytes + refsBytes), 2 * mem.Megabyte))
+	runPages := pages_needed(runBytes)
 
 	for i in u64(0) ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
 		if desc.Type != .ConventionalMemory do continue
 		TOP_OF_MEM_USED_BY_LEGACY_SYSTEMS :: u64(0x100000)
 		if desc.PhysicalStart < TOP_OF_MEM_USED_BY_LEGACY_SYSTEMS do continue
-		if desc.NumberOfPages >= refsPagesNeeded {
-			refsAddr = desc.PhysicalStart
-			refsDesc = desc
+
+		start := u64(
+			uintptr(mem.align_forward(rawptr(uintptr(desc.PhysicalStart)), 2 * mem.Megabyte)),
+		)
+		end := desc.PhysicalStart + desc.NumberOfPages * shared.PAGE_SIZE
+		if start + runBytes <= end {
+			runAddr = start
+			runDesc = desc
 			break
 		}
-	}
-	print.kensure(refsDesc != nil, "no region large enough for pmm refs")
-	assert(refsAddr % shared.PAGE_SIZE == 0, "pmm refs not page-aligned")
 
-	p.refs = mem.slice_ptr(cast(^u32)uintptr(refsAddr), int(totalPages))
+	}
+	print.kensure(runDesc != nil, "no region large enough for pmm refs")
+	assert(runAddr % (2 * mem.Megabyte) == 0)
+	assert(kernelBytes % align_of(u32) == 0)
+	mem.zero(rawptr(uintptr(runAddr)), int(runBytes))
+	p.runPhys = runAddr
+	p.runBytes = runBytes
+	p.refs = mem.slice_ptr(cast(^u32)uintptr(runAddr + kernelBytes), int(totalPages))
+
 	p.totalPages = totalPages
 	slice.fill(p.refs, REFS_NOT_RAM)
 	for i in u64(0) ..< entryCount {
@@ -84,15 +113,12 @@ men_init :: proc(
 		refs_fill(p, pageStart, pageStart + desc.NumberOfPages, 1)
 	}
 
-	refsPageStart := refsAddr / shared.PAGE_SIZE
-	refs_fill(p, refsPageStart + refsPagesNeeded, refsPageStart + refsDesc.NumberOfPages, 0)
 	for i in u64(0) ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
 
 		isConventional := desc.Type == .ConventionalMemory
 		isReclaimable := desc.Type == .LoaderCode || desc.Type == .LoaderData
 		if !isConventional && !isReclaimable do continue
-		if isConventional && desc.PhysicalStart == refsAddr do continue
 
 		pageStart := desc.PhysicalStart / shared.PAGE_SIZE
 		refs_fill(p, max(pageStart, 1), pageStart + desc.NumberOfPages, 0)
@@ -103,6 +129,7 @@ men_init :: proc(
 		refs_fill(p, img.base / shared.PAGE_SIZE, pages_needed(img.end), 1)
 	}
 	refs_fill(p, TRAMPOLINE_PHYS / shared.PAGE_SIZE, TRAMPOLINE_PHYS / shared.PAGE_SIZE + 1, 1)
+	refs_fill(p, runAddr / shared.PAGE_SIZE, runAddr / shared.PAGE_SIZE + runPages, 1)
 
 	mmapBase := u64(uintptr(rawptr(memoryMap)))
 	mmapStart := mmapBase / shared.PAGE_SIZE
@@ -114,7 +141,15 @@ men_init :: proc(
 		refs_fill(p, base / shared.PAGE_SIZE, pages_needed(base + u64(len(r))), 1)
 	}
 
-	paging_init(p, kernelImg, memoryMap, memoryMapSize, memoryMapDescSize, globalKernel, has1GBPages)
+	paging_init(
+		p,
+		kernelImg,
+		memoryMap,
+		memoryMapSize,
+		memoryMapDescSize,
+		globalKernel,
+		has1GBPages,
+	)
 	refs_fill(p, mmapStart, mmapEnd, 0)
 
 	print.serial_writeln("pmm: loaded")
@@ -122,7 +157,7 @@ men_init :: proc(
 }
 
 refs_fill :: proc "contextless" (p: ^PMM, start, end: u64, value: u32) {
-	print.kassert(start <= end && end <= p.totalPages, "refs_fill: range beyond refs")
+	assert_contextless(start <= end && end <= p.totalPages)
 	for &r in p.refs[start:end] do r = value
 }
 
@@ -154,18 +189,20 @@ mmap_desc :: #force_inline proc(
 	)
 }
 map_kernel_mmio :: proc(p: ^PMM, phys, size: u64, pageSize: lmem.PageSize) {
-	LIMIT :: KERNEL_ENTRY_REGION - KERNEL_DIRECT_MAP
-	print.kensure(size <= LIMIT && phys <= LIMIT - size)
+	print.kensure(
+		size <= DIRECT_MAP_LIMIT && phys <= DIRECT_MAP_LIMIT - size,
+		"map_kernel_mmio: range beyond the direct map",
+	)
 	pageBytes := lmem.page_bytes(pageSize)
 	for offset: u64 = 0; offset < size; offset += pageBytes {
-		print.kassert(slot_available(kernelPML4, KERNEL_DIRECT_MAP + phys + offset, pageSize))
+		assert(slot_available(p, p.kernelPML4, KERNEL_DIRECT_MAP + phys + offset, pageSize))
 		map_page(
 			p,
-			kernelPML4,
+			p.kernelPML4,
 			phys + offset,
 			KERNEL_DIRECT_MAP + phys + offset,
 			pageSize,
-			lmem.PageFlags{.Present, .Write, .NX, .PCD, .PWT} + kernelGlobalFlag,
+			lmem.PageFlags{.Present, .Write, .NX, .PCD, .PWT} + p.kernelGlobalFlag,
 			bootstrap = true,
 		)
 	}

@@ -22,8 +22,25 @@ OPEN PROBLEM (discussing now, start over on design):
 
 Session lessons (user very angry 2026-12-05): never claim something unchecked ("no nvme left", "breaks nothing", "1 page covers it" were false); never decide logic yourself, ask; no walls of text, important caveats FIRST and short; check proposals against CLAUDE.md + root mds BEFORE sending; audit concurrency (read-lock assumptions) before proposing lock changes; no made-up limits; "you do it" = do it.
 
+## Exposed kernel state (user 2026-12-06)
+
+- All kernel state readable by every program, written only by the kernel.
+- Lives at its phys address (identity, SASOS). REFS_ADDR / CPU_INFO_ADDR slot-255 aliases are WRONG (not real RAM); remove them.
+- One contiguous phys run, 2MB-aligned, whole 2MB chunks. Kernel builds its PT pages once; every domain's PD entries point at those same PT pages.
+- Pointers inside exposed state = phys addresses. kernelState moves out of kernel .data into the run. CpuState goes in the run too (kernel also maps those pages into the entry region).
+- DONE 2026-12-06: CpuState split. Private CpuEntry {cpu, kernelStackTop, userSyscallRsp, userCr3, syscallScratch} (gs base, asm offsets 0-32, entry region, kernelState.cpuEntries, cpu_entry(cpu)). Plain kernel globals moved into KernelState. Not moved yet: asm-exported (kernel_cr3_value, kernel_cpu_needs_verw, kernel_cpu_has_smap, kernel_xsave_mask, kernel_has_xsavec, kernel_init_xsave, kernelPML4), idt/GIDTDescriptor, gKernelCtx (code pointers), pmm package globals.
+- Run layout (2026-12-09, user said "go do it"): KernelState, cpus, cpu infos, refs LAST (refs size only known in mem_init). Every part starts RUN_PART_ALIGN (64) aligned (kernel-state.odin). kernelBytes computed in kernel_main.
+- Globals (user 2026-12-09): all go into KernelState (proofs, one replicable state). asm reaches them via ONE exported root symbol pointing to the run (fields at #assert'd offsets). pmm globals -> PMM struct: DONE 2026-12-09 (kernelPML4, kernelImg, kernelGlobalFlag, pages1GB, entryRegionNext, directMapBase). phys_to_ptr/ptr_to_phys/phys_to_slice/slot_available/unmap_page take p; kernel package passes &kernelState.pmm. Left: asm 6, idt, gKernelCtx.
+- print.kassert -> assert/assert_contextless: DONE 2026-12-09.
+- Notes marked "decided" elsewhere in this file are not reliably the user's. Check against CLAUDE.md before citing.
+
+## Address space (user 2026-12-09)
+- SASOS: every pointer = phys, kernel included. Direct map (KERNEL_DIRECT_MAP, directMapBase, phys_to_ptr) is WRONG; came from commit 45cec6a (2026-09-28 "Kernel audit: high-half direct map"). Restore the pre-45cec6a design (a4e5083): kernelPML4 identity-maps all RAM; non-meltdown domains = all RAM identity U=0 + own pages U=1 (old pml4_deep_copy removeUserBit), kernel runs on domain cr3 (needed: grant_wake_locked etc touch other domains' memory). Meltdown: domain gets kernel entry only, cr3 switch. SMAP off, WP off (run is U=1 RO, kernel writes it). Not started.
+
 ## Work rules (user)
 
+- Asserts (user 2026-12-06): `assert_contextless` in contextless procs, plain `assert` otherwise. No message text. Not print.kassert.
+- print.kensure ALWAYS has a message (user 2026-12-09): it is a production crash.
 - Never invent limits or design and present them as fact. Facts: cite file:line or spec. Proposals: label them, the user decides.
 - Context = files in the working tree only. Read git history only when the user asks.
 - Never recommend least-work-now options that cost perf or break design long term. Never offer "accept the hole / fix later" options: no bugs left in.

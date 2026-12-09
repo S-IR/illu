@@ -59,7 +59,7 @@ foreign _ {
 }
 
 grant_charge :: proc "contextless" (weight: u64) -> u64 {
-	return tscTicksPerMs * GRANT_SLICE_MS * userschedule.SCHED_WEIGHT_TOTAL / weight
+	return kernelState.tscTicksPerMs * GRANT_SLICE_MS * userschedule.SCHED_WEIGHT_TOTAL / weight
 }
 
 cpu_kick :: proc "contextless" (cpu: ^CpuState) {
@@ -71,7 +71,7 @@ cpu_kick :: proc "contextless" (cpu: ^CpuState) {
 }
 
 grant_arm_slice :: proc "contextless" (cpu: ^CpuState) {
-	lapic_set_deadline(tscTicksPerMs * GRANT_SLICE_MS)
+	lapic_set_deadline(kernelState.tscTicksPerMs * GRANT_SLICE_MS)
 	cpu.sliceArmed = true
 }
 
@@ -375,10 +375,10 @@ sleep_target :: proc(
 		idleLevel = min(idleLevel, sleeper.idleLevel)
 	}
 	if len(cpu.sleepers) > 0 {
-		watched = (^u64)(pmm.phys_to_ptr(cpu.sleepers[0].addr))
+		watched = (^u64)(pmm.phys_to_ptr(&kernelState.pmm, cpu.sleepers[0].addr))
 		watchedOld = cpu.sleepers[0].oldValue
 	}
-	if len(cpu.sleepers) > 1 || (len(cpu.sleepers) > 0 && info.idleCount == 0) do deadline = min(deadline, ah.rdtsc_asm() + tscTicksPerMs / SLEEPER_POLLS_PER_MS)
+	if len(cpu.sleepers) > 1 || (len(cpu.sleepers) > 0 && info.idleCount == 0) do deadline = min(deadline, ah.rdtsc_asm() + kernelState.tscTicksPerMs / SLEEPER_POLLS_PER_MS)
 	return
 }
 
@@ -387,9 +387,9 @@ grant_wake_locked :: proc(cpu: ^CpuState) {
 	for idx := len(cpu.sleepers) - 1; idx >= 0; idx -= 1 {
 		sleeper := cpu.sleepers[idx]
 		changed :=
-			intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(sleeper.addr))) != sleeper.oldValue
+			intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(&kernelState.pmm, sleeper.addr))) != sleeper.oldValue
 		if !changed && now < sleeper.deadline do continue
-		saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(u64(uintptr(sleeper.saveArea))))
+		saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, u64(uintptr(sleeper.saveArea))))
 		result := shared.Error.None if changed else shared.Error.Timeout
 		saveArea.rax = u64(result)
 		grant := sleeper.grant
@@ -405,7 +405,7 @@ grant_preempt :: proc(cpu: ^CpuState, frame: ^InterruptFrame) -> ! {
 	assert(grant.domain != nil)
 	assert(grant.saveArea != nil)
 	if intrinsics.atomic_load(&grant.weight) != 0 {
-		saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(u64(uintptr(grant.saveArea))))
+		saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, u64(uintptr(grant.saveArea))))
 		user_save_area_store(saveArea, frame)
 	}
 	grant_switch_out(cpu, nil)
@@ -414,7 +414,7 @@ grant_fault :: proc(cpu: ^CpuState, frame: ^InterruptFrame) -> ! {
 	grant := &cpu.currentGrant
 	assert(grant.domain != nil)
 	assert(grant.saveArea != nil)
-	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(u64(uintptr(grant.saveArea))))
+	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, u64(uintptr(grant.saveArea))))
 	if intrinsics.atomic_load(&grant.weight) == 0 || saveArea.control.restoring {
 		grant_exit()
 	}
@@ -466,10 +466,10 @@ syscall_wait_on :: proc(addr, oldValue, deadline: u64) -> shared.Error {
 		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
 		if !user_mapped_range_accessible_NO_LOCK(domain, addr, 8, false) do return .InvalidAddress
 	}
-	if intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(addr))) != oldValue do return .None
+	if intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(&kernelState.pmm, addr))) != oldValue do return .None
 	if ah.rdtsc_asm() >= deadline do return .Timeout
 
-	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(u64(uintptr(grant.saveArea))))
+	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, u64(uintptr(grant.saveArea))))
 	if saveArea.control.restoring do return .InvalidSaveArea
 	syscall_save_area_store(cpu, saveArea)
 	grant_switch_out(cpu, WaitTarget{addr = addr, oldValue = oldValue, deadline = deadline})
@@ -477,7 +477,7 @@ syscall_wait_on :: proc(addr, oldValue, deadline: u64) -> shared.Error {
 
 syscall_save_area_store :: proc(cpu: ^CpuState, saveArea: ^userschedule.UserSaveArea) {
 	assert(!saveArea.control.restoring)
-	frame := (^SyscallFrame)(uintptr(cpu.kernelStackTop) - size_of(SyscallFrame))
+	frame := (^SyscallFrame)(uintptr(cpu_entry(cpu).kernelStackTop) - size_of(SyscallFrame))
 	saveArea.rbx = frame.rbx
 	saveArea.rbp = frame.rbp
 	saveArea.r12 = frame.r12
@@ -486,7 +486,7 @@ syscall_save_area_store :: proc(cpu: ^CpuState, saveArea: ^userschedule.UserSave
 	saveArea.r15 = frame.r15
 	saveArea.rip = frame.rip
 	saveArea.rflags = frame.rflags
-	saveArea.rsp = cpu.userSyscallRsp
+	saveArea.rsp = cpu_entry(cpu).userSyscallRsp
 	saveArea.gsBase = ah.rdmsr_asm(IA32_KERNEL_GS_BASE)
 	save_area_xsave(saveArea)
 	saveArea.control.restoring = true

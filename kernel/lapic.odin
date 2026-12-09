@@ -28,8 +28,8 @@ lapic_init :: proc() {
 	tscEnd := ah.rdtsc_asm()
 
 	print.kensure(tscEnd > tscStart, "TSC did not advance during PIT calibration")
-	tscTicksPerMs = (tscEnd - tscStart) / calibrationMs
-	print.kensure(tscTicksPerMs * GRANT_SLICE_MS < u64(1) << 40, "lapic: tsc too fast for grant accounting")
+	kernelState.tscTicksPerMs = (tscEnd - tscStart) / calibrationMs
+	print.kensure(kernelState.tscTicksPerMs * GRANT_SLICE_MS < u64(1) << 40, "lapic: tsc too fast for grant accounting")
 
 	lapic_enable_percpu()
 
@@ -89,7 +89,6 @@ ApicBaseFlag :: enum u64 {
 }
 ApicBaseFlags :: bit_set[ApicBaseFlag;u64]
 
-tscTicksPerMs: u64
 TimerMode :: enum u8 {
 	OneShot     = 0,
 	Periodic    = 1,

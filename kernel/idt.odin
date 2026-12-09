@@ -152,7 +152,7 @@ InterruptFrame :: struct #packed {
 @(export)
 exception_handler :: proc "c" (frame: ^InterruptFrame) {
 	userMode := (frame.cs & 3) == 3
-	if userMode && cpuMeltdownVulnerable do kernel_switch_cr3()
+	if userMode && kernelState.cpuMeltdownVulnerable do kernel_switch_cr3()
 
 	context = gKernelCtx
 	if frame.interruptNumber == VECTOR_APIC_TIMER {
@@ -167,7 +167,7 @@ exception_handler :: proc "c" (frame: ^InterruptFrame) {
 			cpu := gs_read_cpustate()
 			if intrinsics.atomic_load(&cpu.currentGrant.weight) == 0 do grant_exit()
 			grant_arm_slice_if_contended(cpu)
-			if cpuMeltdownVulnerable {
+			if kernelState.cpuMeltdownVulnerable {
 				ah.write_cr3(domain_cr3(cpu, cpu.currentGrant.domain))
 			} else {
 				tlb_sync(cpu)
@@ -176,7 +176,7 @@ exception_handler :: proc "c" (frame: ^InterruptFrame) {
 		return
 	}
 	if userMode {
-		spinlock.lock(&serialPrintLock, nil)
+		spinlock.lock(&kernelState.serialPrintLock, nil)
 		print.serial_write("domain fault: ")
 		print.serial_write(exceptionNames[frame.interruptNumber])
 		print.serial_write(" at rip=")
@@ -188,7 +188,7 @@ exception_handler :: proc "c" (frame: ^InterruptFrame) {
 		print.serial_write(" domain.pml4=")
 		print.serial_write_hex(gs_read_cpustate().currentGrant.domain.pml4)
 		print.serial_writeln("")
-		spinlock.unlock(&serialPrintLock, nil)
+		spinlock.unlock(&kernelState.serialPrintLock, nil)
 		grant_fault(gs_read_cpustate(), frame)
 	}
 

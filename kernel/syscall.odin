@@ -17,7 +17,6 @@ syscall_return_noncanonical :: proc "c" () -> ! {
 	print.serial_writeln("syscall: non-canonical return rip, grant dropped")
 	grant_exit()
 }
-serialPrintLock: spinlock.Spinlock
 
 syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: shared.Error) {
 	domain := gs_read_cpustate().currentGrant.domain
@@ -87,7 +86,7 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 	context = gKernelCtx
 	cpu := gs_read_cpustate()
 	assert(cpu.currentGrant.domain != nil)
-	defer if cpuMeltdownVulnerable do cpu.userCr3 = domain_cr3(cpu, cpu.currentGrant.domain)
+	defer if kernelState.cpuMeltdownVulnerable do cpu_entry(cpu).userCr3 = domain_cr3(cpu, cpu.currentGrant.domain)
 	defer if intrinsics.atomic_load(&cpu.currentGrant.weight) == 0 do grant_exit()
 
 	switch syscalls.Syscall(nr) {
@@ -136,9 +135,9 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
 		if !user_mapped_range_accessible_NO_LOCK(domain, a1, a2, false) do return max(u64), max(u64)
 
-		label := string(([^]u8)(pmm.phys_to_ptr(a1))[:a2])
-		spinlock.lock(&serialPrintLock, nil)
-		defer spinlock.unlock(&serialPrintLock, nil)
+		label := string(([^]u8)(pmm.phys_to_ptr(&kernelState.pmm, a1))[:a2])
+		spinlock.lock(&kernelState.serialPrintLock, nil)
+		defer spinlock.unlock(&kernelState.serialPrintLock, nil)
 		print.serial_write("dbg: ")
 		print.serial_write(label)
 		print.serial_write(" ")

@@ -32,8 +32,8 @@ protdomain_new :: proc(authorityPtr: ^byte) -> (pd: ^ProtectionDomain, err: mem.
 	newPD.weightFree = userschedule.SCHED_WEIGHT_TOTAL
 
 	pmm.map_kernel_image(&kernelState.pmm, newPD.pml4)
-	pmm.pml4_share_kernel_half(newPD.pml4, entryRegionOnly = cpuMeltdownVulnerable)
-	if cpuHasPCID {
+	pmm.pml4_share_kernel_half(&kernelState.pmm, newPD.pml4, entryRegionOnly = kernelState.cpuMeltdownVulnerable)
+	if kernelState.cpuHasPCID {
 		pcidGuards := [][]byte{mem.ptr_to_bytes(&kernelState.pcidAllocator)}
 		spinlock.lock(&kernelState.pcidAllocator.lock, pcidGuards)
 		defer spinlock.unlock(&kernelState.pcidAllocator.lock, pcidGuards)
@@ -116,7 +116,7 @@ tlb_sync :: proc "contextless" (cpu: ^CpuState) {
 	if domain == nil do return
 	gen := intrinsics.atomic_load(&domain.tlbGen)
 	if intrinsics.atomic_load(&cpu.tlbAckGen) >= gen do return
-	if cpuMeltdownVulnerable {
+	if kernelState.cpuMeltdownVulnerable {
 		intrinsics.atomic_store(&cpu.tlbAckGen, gen)
 		return
 	}
@@ -126,7 +126,7 @@ tlb_sync :: proc "contextless" (cpu: ^CpuState) {
 domain_cr3 :: proc "contextless" (cpu: ^CpuState, domain: ^ProtectionDomain) -> u64 {
 	gen := intrinsics.atomic_load(&domain.tlbGen)
 	intrinsics.atomic_store(&cpu.tlbAckGen, gen)
-	if !cpuHasPCID || domain.pcid == 0 do return domain.pml4
+	if !kernelState.cpuHasPCID || domain.pcid == 0 do return domain.pml4
 	cr3 := domain.pml4 | u64(domain.pcid)
 	if cpu.pcidSeenGen[domain.pcid] == gen do return cr3 | PCID_NOFLUSH_BIT
 	cpu.pcidSeenGen[domain.pcid] = gen
@@ -149,7 +149,7 @@ PCID_NOFLUSH_BIT :: u64(1) << 63
 kernelCr3Value: u64
 
 kernel_switch_cr3 :: proc "contextless" () {
-	print.kassert(kernelCr3Value != 0)
+	assert_contextless(kernelCr3Value != 0)
 	ah.write_cr3(kernelCr3Value)
 }
 syscall_prot_domain_create :: proc(
@@ -282,8 +282,8 @@ syscall_prot_domain_edit :: proc(
 			if .Present not_in removed.flags do continue
 			pageBytes := lmem.page_bytes(removed.pageSize)
 			for offset := u64(0); offset < removed.size; offset += pageBytes {
-				unmapped := pmm.unmap_page(target.pml4, removed.logical + offset, removed.pageSize)
-				print.kassert(unmapped)
+				unmapped := pmm.unmap_page(&kernelState.pmm, target.pml4, removed.logical + offset, removed.pageSize)
+				assert(unmapped)
 			}
 			if tlbGen == 0 {
 				tlbGen = intrinsics.atomic_add(&kernelState.tlbGenCounter, 1) + 1

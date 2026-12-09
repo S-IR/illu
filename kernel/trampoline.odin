@@ -19,7 +19,7 @@ foreign _ {
 install_trampoline :: proc(dsyPhys: rawptr, cr3, stack, entry, cpu: u64) {
 	src := rawptr(trampoline_start)
 	size := int(uintptr(rawptr(trampoline_end)) - uintptr(src))
-	print.kassert(size <= shared.PAGE_SIZE, "install_trampoline: trampoline larger than one page")
+	assert(size <= shared.PAGE_SIZE)
 	print.kensure(
 		cr3 < u64(1) << 32,
 		"install_trampoline: CR3 must fit in 32 bits for 32-bit AP bring-up",
@@ -49,7 +49,7 @@ install_trampoline :: proc(dsyPhys: rawptr, cr3, stack, entry, cpu: u64) {
 
 US_PER_MS :: 1000
 tsc_delay_us :: proc(us: u64) {
-	target := ah.rdtsc_asm() + (tscTicksPerMs * us) / US_PER_MS
+	target := ah.rdtsc_asm() + (kernelState.tscTicksPerMs * us) / US_PER_MS
 	for ah.rdtsc_asm() < target {}
 }
 
