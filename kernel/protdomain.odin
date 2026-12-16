@@ -282,7 +282,7 @@ syscall_prot_domain_edit :: proc(
 			if .Present not_in removed.flags do continue
 			pageBytes := lmem.page_bytes(removed.pageSize)
 			for offset := u64(0); offset < removed.size; offset += pageBytes {
-				unmapped := pmm.unmap_page(&kernelState.pmm, target.pml4, removed.logical + offset, removed.pageSize)
+				unmapped := pmm.unmap_page(target.pml4, removed.logical + offset, removed.pageSize)
 				assert(unmapped)
 			}
 			if tlbGen == 0 {

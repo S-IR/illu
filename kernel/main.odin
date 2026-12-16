@@ -42,7 +42,7 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 			has1GBPages = cpuid_has_1gb_pages(),
 		)
 
-		kernelState = (^KernelState)(pmm.phys_to_ptr(&bootPMM, bootPMM.runPhys))
+		kernelState = (^KernelState)(uintptr(bootPMM.runPhys))
 		kernelState.pmm = bootPMM
 		kernelState.pcidAllocator.next = 2
 		kernelState.cpuMeltdownVulnerable = meltdown
@@ -62,7 +62,7 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 
 	gKernelCtx = context
 
-	cpus_init(pmm.phys_to_slice(&kernelState.pmm, params.apicIds))
+	cpus_init(params.apicIds)
 	adam_init(params.adamImg, params.pciDevices)
 
 	grant_loop()

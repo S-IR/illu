@@ -16,13 +16,10 @@ PMM :: struct #all_or_none {
 	kernelImg:         elf.ElfImage,
 	kernelGlobalFlag:  lmem.PageFlags,
 	pages1GB:          bool,
-	entryRegionNext:   u64,
-	directMapBase:     u64,
 	runPhys, runBytes: u64,
 }
 TRAMPOLINE_PHYS :: u64(0x8000)
 REFS_NOT_RAM :: max(u32)
-DIRECT_MAP_LIMIT :: KERNEL_ENTRY_REGION - KERNEL_DIRECT_MAP
 
 mem_init :: proc(
 	p: ^PMM,
@@ -96,7 +93,7 @@ mem_init :: proc(
 		}
 
 	}
-	print.kensure(runDesc != nil, "no region large enough for pmm refs")
+	print.kensure(runDesc != nil, "mem_init: no region large enough for the run")
 	assert(runAddr % (2 * mem.Megabyte) == 0)
 	assert(kernelBytes % align_of(u32) == 0)
 	mem.zero(rawptr(uintptr(runAddr)), int(runBytes))
@@ -195,7 +192,7 @@ map_kernel_mmio :: proc(p: ^PMM, phys, size: u64, pageSize: lmem.PageSize) {
 	)
 	pageBytes := lmem.page_bytes(pageSize)
 	for offset: u64 = 0; offset < size; offset += pageBytes {
-		assert(slot_available(p, p.kernelPML4, KERNEL_DIRECT_MAP + phys + offset, pageSize))
+		assert(slot_available(p.kernelPML4, KERNEL_DIRECT_MAP + phys + offset, pageSize))
 		map_page(
 			p,
 			p.kernelPML4,

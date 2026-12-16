@@ -30,7 +30,6 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 
 	pd, dErr := protdomain_new(writablePtrByAdam)
 	print.kensure(dErr == nil, "adam_init: ProtectionDomain alloc failed")
-	pcies := pmm.phys_to_slice(&kernelState.pmm, pciesPhys)
 
 	for seg in adamImg.segments {
 		flags := lmem.PageFlags{.Present, .User, .NX}
@@ -44,7 +43,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 		)
 	}
 
-	for device in pcies {
+	for device in pciesPhys {
 		configPage := pmm.addr_round_down_to_page(device.configBase)
 		adam_track_pages(
 			pd,
@@ -57,7 +56,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	}
 
 	devicesStart := u64(uintptr(raw_data(pciesPhys)))
-	devicesEnd := devicesStart + u64(len(pcies)) * size_of(pci.Device)
+	devicesEnd := devicesStart + u64(len(pciesPhys)) * size_of(pci.Device)
 	adam_track_pages(
 		pd,
 		pmm.addr_round_down_to_page(devicesStart),
@@ -78,7 +77,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	stackTop := usableStart + ADAM_STACK_SIZE - 8
 	assert(stackTop % 16 == 8)
 
-	for pcieDevice in pcies {
+	for pcieDevice in pciesPhys {
 		for bar in pcieDevice.bars {
 			if !bar.isMemory || bar.size == 0 do continue
 			assert(bar.addr != 0)
@@ -120,7 +119,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 		USER_DATA_FLAGS,
 	)
 
-	area := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, saveAreaPhys))
+	area := (^userschedule.UserSaveArea)(uintptr(saveAreaPhys))
 	userschedule.save_area_init(area, adamImg.entry, stackTop)
 	area.rdi = u64(syscalls.SchedulerEnterReason.Start)
 	area.rsi = u64(uintptr(raw_data(pciesPhys)))

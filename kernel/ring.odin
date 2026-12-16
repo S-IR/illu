@@ -167,7 +167,7 @@ syscall_ring_submit :: proc(
 
 		tail := ring.mutable.sqTail
 		mem.copy(
-			pmm.phys_to_ptr(&kernelState.pmm, ring.sq.phys + tail * ring.sq.entrySize),
+			rawptr(uintptr(ring.sq.phys + tail * ring.sq.entrySize)),
 			raw_data(slot),
 			int(ring.sq.entrySize),
 		)
@@ -192,7 +192,7 @@ syscall_ring_submit :: proc(
 		return 0, entryErr
 	}
 	intrinsics.atomic_thread_fence(.Release)
-	intrinsics.volatile_store((^u32)(pmm.phys_to_ptr(&kernelState.pmm, ring.sq.doorbell)), u32(ring.mutable.sqTail))
+	intrinsics.volatile_store((^u32)(uintptr(ring.sq.doorbell)), u32(ring.mutable.sqTail))
 	return accepted, .None
 }
 
@@ -295,10 +295,10 @@ syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
 	}
 	if waitAddr == 0 do return .None
 	assert(waitAddr % 8 == 0)
-	if intrinsics.atomic_load((^u64)(pmm.phys_to_ptr(&kernelState.pmm, waitAddr))) != waitOld do return .None
+	if intrinsics.atomic_load((^u64)(uintptr(waitAddr))) != waitOld do return .None
 	if ah.rdtsc_asm() >= deadline do return .Timeout
 
-	saveArea := (^userschedule.UserSaveArea)(pmm.phys_to_ptr(&kernelState.pmm, u64(uintptr(grant.saveArea))))
+	saveArea := grant.saveArea
 	if saveArea.control.restoring do return .InvalidSaveArea
 	syscall_save_area_store(cpu, saveArea)
 	grant_switch_out(cpu, WaitTarget{addr = waitAddr, oldValue = waitOld, deadline = deadline})
@@ -331,16 +331,14 @@ ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (waitAddr, waitOld: u64) {
 	for consumed < ring.cq.depth {
 		wordAddr :=
 			ring.cq.phys + ring.mutable.cqHead * ring.cq.entrySize + (ring.cq.phaseOffset &~ 7)
-		word := intrinsics.volatile_load((^u64)(pmm.phys_to_ptr(&kernelState.pmm, wordAddr)))
+		word := intrinsics.volatile_load((^u64)(uintptr(wordAddr)))
 		phase := u8(word >> ((ring.cq.phaseOffset & 7) * 8 + ring.cq.phaseBit)) & 1
 		if phase != ring.mutable.cqPhase {
 			waitAddr, waitOld = wordAddr, word; break
 		}
 		intrinsics.atomic_thread_fence(.Acquire)
 
-		cqe := ([^]u8)(
-			pmm.phys_to_ptr(&kernelState.pmm, ring.cq.phys + ring.mutable.cqHead * ring.cq.entrySize),
-		)[:ring.cq.entrySize]
+		cqe := ([^]u8)(uintptr(ring.cq.phys + ring.mutable.cqHead * ring.cq.entrySize))[:ring.cq.entrySize]
 
 		token, ok := endian.get_u16(cqe[ring.cq.tokenOffset:], .Little); assert(ok)
 		status: u16
@@ -366,7 +364,7 @@ ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (waitAddr, waitOld: u64) {
 	if consumed > 0 {
 		intrinsics.atomic_thread_fence(.Release)
 		intrinsics.volatile_store(
-			(^u32)(pmm.phys_to_ptr(&kernelState.pmm, ring.cq.doorbell)),
+			(^u32)(uintptr(ring.cq.doorbell)),
 			u32(ring.mutable.cqHead),
 		)
 	}

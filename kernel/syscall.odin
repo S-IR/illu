@@ -135,7 +135,7 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
 		if !user_mapped_range_accessible_NO_LOCK(domain, a1, a2, false) do return max(u64), max(u64)
 
-		label := string(([^]u8)(pmm.phys_to_ptr(&kernelState.pmm, a1))[:a2])
+		label := string(([^]u8)(uintptr(a1))[:a2])
 		spinlock.lock(&kernelState.serialPrintLock, nil)
 		defer spinlock.unlock(&kernelState.serialPrintLock, nil)
 		print.serial_write("dbg: ")

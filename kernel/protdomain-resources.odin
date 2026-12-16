@@ -13,7 +13,7 @@ user_copy_in_NO_LOCK :: proc "contextless" (
 ) -> bool {
 	bytes := u64(len(dst) * size_of(T))
 	if !user_mapped_range_accessible_NO_LOCK(domain, src, bytes, false) do return false
-	mem.copy(raw_data(dst), pmm.phys_to_ptr(&kernelState.pmm, src), int(bytes))
+	mem.copy(raw_data(dst), rawptr(uintptr(src)), int(bytes))
 	return true
 }
 user_copy_out_NO_LOCK :: proc "contextless" (
@@ -23,7 +23,7 @@ user_copy_out_NO_LOCK :: proc "contextless" (
 ) -> bool {
 	bytes := u64(len(src) * size_of(T))
 	if !user_mapped_range_accessible_NO_LOCK(domain, dst, bytes, true) do return false
-	mem.copy(pmm.phys_to_ptr(&kernelState.pmm, dst), raw_data(src), int(bytes))
+	mem.copy(rawptr(uintptr(dst)), raw_data(src), int(bytes))
 	return true
 }
 
@@ -61,7 +61,7 @@ ranges_overlap :: proc "contextless" (aPhys, aSize, bPhys, bSize: u64) -> bool {
 region_mappable :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool {
 	pageBytes := lmem.page_bytes(r.pageSize)
 	for offset := u64(0); offset < r.size; offset += pageBytes {
-		if !pmm.slot_available(&kernelState.pmm, pml4, r.logical + offset, r.pageSize) do return false
+		if !pmm.slot_available(pml4, r.logical + offset, r.pageSize) do return false
 	}
 	return true
 }

@@ -309,9 +309,6 @@ interrupt_dispatch:
     testb $3, FRAME_CS(%rsp)
     jz 1f
     swapgs
-    testb $1, kernel_cpu_has_smap(%rip)
-    jz 1f
-    clac
 1:
     fxsave (%rsp)
     mov %rsp, %rdi

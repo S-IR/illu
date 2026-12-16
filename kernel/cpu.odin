@@ -82,7 +82,7 @@ cpus_init :: proc(apicIds: []u32) {
 	cpuInfosBytes := pmm.addr_round_up_to_page(u64(cpu_infos_bytes(cpuCount)))
 	kernelState.cpuInfosPhys = pmm.boot_alloc(&kernelState.pmm, cpuInfosBytes)
 	print.kensure(kernelState.cpuInfosPhys != 0, "cpus_init: cpu info alloc failed")
-	kernelState.cpuInfos = (^userschedule.CpuInfoPage)(pmm.phys_to_ptr(&kernelState.pmm, kernelState.cpuInfosPhys))
+	kernelState.cpuInfos = (^userschedule.CpuInfoPage)(uintptr(kernelState.cpuInfosPhys))
 	kernelState.cpuInfos.cpuCount = u32(cpuCount)
 	print.kensure(kernelState.tscTicksPerMs != 0, "cpus_init: lapic_init must calibrate the tsc first")
 	kernelState.cpuInfos.tscTicksPerMs = kernelState.tscTicksPerMs
@@ -122,7 +122,7 @@ cpu_init :: proc(cpu: ^CpuState, apicId: u32) {
 	if kernelState.cpuHasPCID {
 		pcidSeenGenPhys := pmm.boot_alloc(&kernelState.pmm, u64(PCID_MAX) * size_of(u64))
 		print.kensure(pcidSeenGenPhys != 0, "OOM cpu_init: pcid generations")
-		cpu.pcidSeenGen = ([^]u64)(pmm.phys_to_ptr(&kernelState.pmm, pcidSeenGenPhys))[:PCID_MAX]
+		cpu.pcidSeenGen = ([^]u64)(uintptr(pcidSeenGenPhys))[:PCID_MAX]
 	}
 
 	gdt := &kernelState.gdts[idx]
@@ -216,7 +216,6 @@ shared_region_map :: proc() {
 	assert(kernelState.cpuInfos != nil)
 	assert(kernelState.cpuInfos.cpuCount > 0)
 	bytes := u64(cpu_infos_bytes(int(kernelState.cpuInfos.cpuCount)))
-	refsPhys := pmm.ptr_to_phys(&kernelState.pmm, raw_data(kernelState.pmm.refs))
 	assert(kernelState.pmm.totalPages != 0)
 	refsBytes := pmm.addr_round_up_to_page(kernelState.pmm.totalPages * size_of(u32))
 	assert(userschedule.REFS_ADDR + refsBytes <= userschedule.CPU_INFO_ADDR)

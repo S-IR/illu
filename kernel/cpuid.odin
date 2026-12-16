@@ -144,10 +144,7 @@ CR0_NE :: u64(1) << 5
 CR0_WP :: u64(1) << 16
 CR4_PGE_BIT :: u64(1) << 7
 CR4_SMEP_BIT :: u64(1) << 20
-CR4_SMAP_BIT :: u64(1) << 21
 
-@(export, link_name = "kernel_cpu_has_smap")
-cpuHasSMAP: bool
 
 cpuid_structured_ebx_bit :: proc "contextless" (bit: u32) -> bool {
 	vendor: ah.CPUIDResult
@@ -160,12 +157,9 @@ cpuid_structured_ebx_bit :: proc "contextless" (bit: u32) -> bool {
 
 cpu_enable_kernel_protections :: proc "contextless" () {
 	SMEP_CPUID_BIT :: 7
-	SMAP_CPUID_BIT :: 20
-	ah.write_cr0(ah.read_cr0() | CR0_WP | CR0_NE)
+	ah.write_cr0(ah.read_cr0() | CR0_NE)
 	cr4 := ah.read_cr4() | CR4_PGE_BIT
 	if cpuid_structured_ebx_bit(SMEP_CPUID_BIT) do cr4 |= CR4_SMEP_BIT
-	cpuHasSMAP = cpuid_structured_ebx_bit(SMAP_CPUID_BIT)
-	if cpuHasSMAP do cr4 |= CR4_SMAP_BIT
 	ah.write_cr4(cr4)
 }
 
