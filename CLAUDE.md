@@ -27,7 +27,7 @@ If you are not certain about something that you want to do or something that you
 - be very careful with assembly. write #assert where you are assuming an odin lang struct layout. when having kernel issues first check the alignment problems then the argument order passings
 - never leave bugs in
 - returned errors from fns imply either the returned variable or the modified input variables are undefined thus you should never read vars before checking errors
-- we don't really do tests. we buiild so that we can prove that software is not buggy through our tlb like lib/modelcheck library. when we finished wrting a component that we know wont change a lot anymore we prove that it doesn't have bugs.
+- we don't really do tests. we build so that we can prove that software is not buggy through our own prover (prove/, see proof-design.md): symbolic execution over the compiled x86-64 machine code, all inputs. when we finished wrting a component that we know wont change a lot anymore we prove that it doesn't have bugs.
 - assume hardware behaves until we write code specifically about hardware not behaving
 - we write code and design things to allow ease and thoroughness of proving it in the future. we'd like as much proof as possible.
 - STOP PUTTING u8 WHEN YOU MEAN BYTES. USE BYTE for BYTE TYPE

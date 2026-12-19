@@ -1,67 +1,51 @@
-# proof design (PARKED 2026-10-31)
+# proof design (decided with user 2026-12-19)
 
-Parked by user 2026-10-31: build more of the os first (nvme parallelism, net, gpu, keyboard, mouse, disk, screen), then come back and see what the proof lib needs. Kernel may change before then.
+Replaces the old modelcheck plan (2026-10-30, parked 2026-10-31). lib/modelcheck deleted 2026-12-19. Its call sites (spinlock schedHook etc.) left in place on purpose: they show who touches which memory and what protection each fn needs.
+Kernel work stopped for this side quest.
 
-Uncommitted proof work left in tree: kernel/pmm/buddy.odin (@(private) removed from buddy_init), kernel/kernel_model_test.odin (test_kernel_init).
+## Goal
+A prover that takes a compiled Odin binary and proves properties of a fn for ALL inputs, by symbolic execution over x86-64 machine code.
+Start tiny (prove/sample/sample.odin: less_than_100), grow until it proves kernel fns, later contract VM programs.
 
-- Snapshot plan (decided 2026-10-30): raw copy of kernelState bytes + test RAM buffer = snapshot/restore. Compare = walk real structs field by field (not memcmp: freed garbage + heap order differ). Test needs: context.allocator = kernel heap, pmm bitmap + cpus inside test RAM, testCpu set per step (not saved). Hardware state (CR3/TLB/LAPIC) not covered.
+## Decided
+- Input is machine code (ELF), not Odin source, not LLVM IR. Backend independent, widths are in the instructions, no compiler trust, asm helpers provable too.
+- Decoder: Zydis via github.com/pushfq/zydis-odin. Bindings only have a Windows foreign import; need a Linux one for libZydis.a, built on Fedora.
+- ELF: extend lib/elf (kernel will need it too) with symbol lookup in .symtab/.strtab -> fn bytes + address. Prover lives in prove/.
+- Spec = harness fn in Odin returning bool. `assume(cond)` = empty fn the prover knows by name: adds cond as a fact, drops the path if cond is false. Post is written once, inside the harness. No per-fn pre/post annotations (user does not want annotation effort when writing the kernel).
+- Start state: every reg and memory byte = its own name (any value). Only ABI facts fixed (rsp alignment, return address at [rsp]).
+- Only goal: every path reaching the harness ret has al != 0 provable from its facts.
+- Result per harness: PROVEN / FAIL (path facts + concrete counterexample input) / UNKNOWN (could not decide). UNKNOWN is never reported as FAIL or PROVEN.
+- Decision procedure: own bit-vector solver. Exprs bit-blasted to SAT, own CDCL solver. Simplifier in front (constant fold, known bits) so most queries never reach SAT. Later: DRAT check of UNSAT answers so the solver need not be trusted.
+- Expr storage: one append-only, deduplicated table. Structurally equal <=> same index (O(1) equality). Constructor simplifies on insert.
+- State: fixed-size value (pc, regs as Expr indices, flags, facts). Fork = memcpy. At a conditional jump each side gets its condition as a fact.
+- Instruction semantics: one switch case per instruction. First set: cmp, jcc (jae/jb), mov, xor, setcc, ret. Add more only when a real fn needs them.
+- Parallel work units, all independent: harnesses; paths (queue of States shared by N threads); solver queries (cached by (facts, goal) indices).
+- Calls: fn summaries, computed automatically (user idea). First time a fn is reached, run it symbolically once with its own params as names; store fn -> list of (path condition, outputs) in a table. Every later call site substitutes its args into the summary instead of re-running the callee. Summaries are in terms of params, not concrete results.
+- Prove a buggy version (x < 200) fails, to show bugs are caught.
 
-## Proof plan (decided with user 2026-10-30)
+## Stages
+1. sample less_than_100.
+2. range_ok-style u64 math.
+3. memory: stack, then struct pointers.
+4. calls (summaries).
+5. loops with invariants.
+6. indirect calls / context.allocator.
+Bounds-check panics are trap paths; user decides whether they count as bugs.
 
-Decisions:
-- ONE proof for the WHOLE kernel, ONE test file, grown bite by bite. Not per-syscall proofs (bugs live across call sequences).
-- Run the REAL Odin code. No abstract models, no symbolic execution, no Odin parser, no binary analysis. Rules describe what must / cannot happen on the real state; the checker runs real syscalls in every order and checks every rule after every step. Bounded (few domains, small args), not "all sizes".
-- Rules talk about STATE (who can touch what memory, refcounts, ownership), never about how a syscall works -> a redesign only kills that part's rules.
-- Order: stable core first (domains, resources, underlays, pmm, grants), ring + contracts after pins / Copy/List land. Write ring/contract rules ready for those refactors.
-- Errors: error = return values garbage, kernel state must still be OK (rules checked after error steps too). Stronger "error changes nothing" = possible, user undecided.
-- Extra wanted later: contract VM step check (P1: validate-passing rules never trap, always halt; only for the contract VM, NOT a general modelcheck feature); poison freed blocks so race_check catches use-after-free (P4: Delete vs memory_access).
-- Dropped: symbolic path enumeration (B), refinement vs abstract spec (C).
+## Not certain / to check
+- Context pointer: with 1 u64 param it arrives in rsi (seen: `add rax,[rsi+0x60]` for context.user_index). Looks like a hidden last arg after the real params; not certain for other param counts / struct params.
+- Summary size when callees write memory; summary paths x caller paths can grow.
+- Shared Expr table across threads needs thread-safe interning; per-thread tables break index equality. Start one thread per harness, path-parallel later.
 
-Bounds (user 2026-10-30: MUST make sure the bound is not a problem; worry about size as little as possible). Plan, all three:
-- B1 inductive step check: build kernel states directly where all rules hold (not only reachable from boot), run ONE syscall, check all rules still hold. Pass = no sequence of any length breaks the rules. Valid built state that breaks = bug or missing rule. OPEN: whole kernel or contract-only (user said contract-only earlier; Claude recommends whole kernel).
-- B2 shrink limits under `when ODIN_TEST` so full / grow / wrap / max all hit in small runs: PCID_MAX ~4, MEMORY_RESOURCES_STARTING_CAP 1, ring depth 2 and 3, pool slots 2-3, etc.
-- B3 boundary args for every number: 0, 1, limit, limit+1, max, phys+size overflow.
-- Left: object count stays small; argument = code treats element N like element 2 (no per-index special case). Argument, not machine-checked.
-- Full all-sizes proof = theorem prover = dropped.
+## Progress
+- 2026-12-19: design decided. No prover code yet.
+- 2026-12-19: lib/modelcheck deleted, CLAUDE.md proof line updated. prove/sample/sample.odin exists (user): `is_less_than_100 :: proc(x: u64) -> bool` (not contextless).
+- Sample asm (odin dev-2026-12): not @(export) = stripped from obj. Build: `odin build prove/sample -build-mode:obj -use-single-module -o:speed -out:sample.o`, then `objdump -d -M intel sample.o`.
+  -o:speed: `cmp rdi,0x64; setb al; ret`. -o:minimal adds `and al,0x1`. -o:none spills rdi to [rsp-0x10]/[rsp-0x8] first (needs stack memory).
+  No branch at any level: no fork for the sample. Instruction set needed: cmp, setb, and, ret (+ mov to/from stack for -o:none).
 
-Done (committed b4419d7):
-- `KernelState` + `kernelState` in kernel/kernel-state.odin (see Kernel facts). pmm pure, heap in state.
-- Snapshot (user wrote, `when ODIN_TEST`): `KernelSnapshot{source, state, ram}`, `kernel_ram(k)` = phys 0 ..< totalPages*PAGE_SIZE via phys_to_ptr, `kernel_snapshot(k, allocator) -> (snap, err)`, `kernel_restore(k, snap)` (asserts k == snap.source, same RAM len), `kernel_snapshot_destroy`.
-- Why raw works: kernelState bytes = roots only; everything else (heap objects, page tables, FreeBlocks, user memory) lives in test RAM. Restore to same addresses -> pointers valid. No replay needed.
-
-User 2026-10-30: "leave the hardware alone as assumptions, same for adam". "take 1 bite at a time". OK to remove @(private) from buddy_init.
-Claude's reading (not user words): callers = plain ProtectionDomains built directly in the start state, no adam_init imitation.
-
-Uncommitted 2026-10-30 (not built / run yet):
-- kernel/pmm/buddy.odin: @(private) removed from buddy_init.
-- kernel/kernel_model_test.odin (user wrote): `test_kernel_init() -> backing`: page-aligned RAM (TEST_RAM_PAGES 128), pmm.directMapBase -> it, `kernelState = {}`, bitmap in RAM page 1, pages 1+bitmapPages.. free, buddy_init, heap.pmm = &pmm, pcidAllocator.next = 2.
-- Watch: kernelState is a plain global, pmm.directMapBase is @(thread_local) in tests; tests touching kernelState (this + TestPcidRace) can race. Claude proposed `-define:ODIN_TEST_THREADS=1`; does not slow the proof (modelcheck.run single-threaded).
-
-To do, in order:
-1. Test setup, bite by bite:
-   1a NEXT: smoke test `@(test)`: test_kernel_init, context.allocator = heap_allocator(&kernelState.heap), snapshot (temp_allocator, NOT kernel heap: it would live in the RAM it copies), alloc_pages one page, restore, expect RAM == snap.ram and freeLists == snap.state.freeLists. Run `odin test kernel -debug -define:KERNEL_BUILD=true`.
-   1b cpus in RAM (heap): only non-hardware fields of cpu_init (kernel/cpu.odin:105): self, grants, sleepers, pcidSeenGen. Boot globals protdomain_new reads (kernelPML4, kernelImgGlobal, cpuHasPCID, cpuMeltdownVulnerable, CpuInfos/cpuInfosPhys) need test values.
-   1c start state: N plain domains + testCpu.currentGrant.domain picks the caller per step (testCpu not in snapshot).
-2. Hook snapshot/restore into modelcheck.run. OPEN: run needs a hashable value State; snapshot holds a slice. Decide state key (e.g. hash of snapshot bytes) with user. Same-meaning states with different heap layouts count as different = more states, still correct.
-3. First proof bite: steps = prot_domain_create / prot_domain_destroy; rule S1.
-4. `kernel_snapshot_compare(a, b)`: walk real structs field by field after restore, follow pointers, keep a->b pointer map (sharing must match), freeLists compared as page sequences. Also assert every lock in k is unlocked at snapshot time. NOT memcmp (freed garbage, heap/free-list order differ).
-5. Later bites: resources+underlays (S2-S4), contracts (S5, S6, P1), pmm/page tables (S7), rings, grants + wait_on, race_check pass with poisoned frees.
-
-Proposed rules (user has not approved each; first proof bite = S1):
-- S1 protDomainPool: slot i in freeSlots <=> prots[i] == nil; freeSlots no dupes.
-- S2 per domain resources: size > 0, phys+size no overflow, sorted by phys, no overlap.
-- S3 every resource inside its underlay range.
-- S4 underlay.refs == number of pointers to it (resources in all domains + ring.underlays + saveAreaUnderlay); no pointer to a freed underlay.
-- S5 contract != nil => flags == {} (contracted never Present). One direction only: unmapped uncontracted resources exist (flags without .Present).
-- S6 each ContractRules owned by exactly one resource; r/w pass contract_validate; not both empty.
-- S7 pml4 maps exactly the domain's Present resources (logical->phys, flags), nothing else in user half.
-- Step rules (need before+after state; OPEN how run passes both): T1 only caller + domains caller has W on (authorityPtr) change. T2 no new access unless caller held it (authority never grows). T3 (optional) error changes nothing.
-
-Open decisions for the user:
-- serialPrintLock (kernel/syscall.odin:20, debug-print lock): into KernelState or not.
-- State key for run (step 2) and before+after for step rules.
-- "error changes nothing" yes/no.
-- P5 (adam's contract programs, e.g. nvme): how, given no symbolic execution. Concrete boundary values = strong but not full proof.
-
-Notes:
-- lib/modelcheck tests: run killed at 300s by me, result unknown (package untouched).
+## Next (when resuming)
+1. User adds @(export) to is_less_than_100, builds sample.o with the command above.
+2. Build Zydis on Fedora (libZydis.a), add Linux foreign import to the zydis-odin bindings.
+3. Extend lib/elf: find symbol in .symtab/.strtab -> fn bytes + address.
+4. Expr table, State, cmp/setb/and/ret semantics, harness + assume, then the solver.
