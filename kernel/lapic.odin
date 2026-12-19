@@ -10,7 +10,6 @@ X2APIC_MSR_LVT_LINT1 :: u32(0x836)
 X2APIC_MSR_LVT_ERROR :: u32(0x837)
 
 lapic_init :: proc() {
-	print.kensure(cpuid_has_x2apic(), "no x2apic available, required for the os")
 	print.kensure(cpuid_has_tsc_deadline(), "CPU does not support TSC-deadline mode")
 	print.kensure(cpuid_has_invariant_tsc(), "CPU does not have an invariant TSC")
 
@@ -36,7 +35,8 @@ lapic_init :: proc() {
 	print.serial_writeln("lapic: x2apic enabled, timer armed")
 }
 
-lapic_enable_percpu :: proc() {
+lapic_enable_x2apic :: proc() {
+	print.kensure(cpuid_has_x2apic(), "no x2apic available, required for the os")
 	MSR_IA32_APIC_BASE :: u32(0x1B)
 	MSR_APIC_BASE_MASK :: u64(0xFFFF_FFFF_F000)
 
@@ -47,6 +47,10 @@ lapic_enable_percpu :: proc() {
 		ah.wrmsr_asm(MSR_IA32_APIC_BASE, (raw & MSR_APIC_BASE_MASK) | 0x800)
 		ah.wrmsr_asm(MSR_IA32_APIC_BASE, (raw & MSR_APIC_BASE_MASK) | 0xC00)
 	}
+}
+
+lapic_enable_percpu :: proc() {
+	lapic_enable_x2apic()
 	VECTOR_APIC_SPURIOUS :: 0xFF
 
 	svr := SvrRegister {

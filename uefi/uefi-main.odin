@@ -51,8 +51,10 @@ import "../lib/acpi"
 import "../lib/elf"
 import "../lib/pci"
 import "../lib/shared"
+import "../lib/userschedule"
 import "core:slice"
 KernelParams :: struct #all_or_none {
+	stacks:             []userschedule.CpuStack,
 	fb:                 shared.FrameBuffer,
 	apicIds:            []u32,
 	pciDevices:         []pci.Device,
@@ -154,6 +156,10 @@ efi_main :: proc "win64" (imageHandle: EFI_HANDLE, systemTable: ^EFI_SYSTEM_TABL
 	)
 	apicIds = apicIds[:acpi.collect_apic_ids(rsdp, apicIds)]
 	if len(apicIds) == 0 do boot_fail(systemTable, &errHandoff[0])
+	stacks := slice.from_ptr(
+		(^userschedule.CpuStack)(alloc_loader_pages(systemTable, u64(len(apicIds) * size_of(userschedule.CpuStack)))),
+		len(apicIds),
+	)
 
 	pciDeviceCount := pci.enumerate(rsdp, nil)
 	pciDevices: []pci.Device
@@ -189,6 +195,7 @@ efi_main :: proc "win64" (imageHandle: EFI_HANDLE, systemTable: ^EFI_SYSTEM_TABL
 			height = u64(gop.Mode.Info.VerticalResolution),
 			stride = u64(gop.Mode.Info.PixelsPerScanLine),
 		},
+		stacks = stacks,
 		apicIds = apicIds,
 		pciDevices = pciDevices,
 		memoryMap = mmap,

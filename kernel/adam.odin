@@ -94,17 +94,9 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 				}
 			}
 			pmm.map_kernel_mmio(&kernelState.pmm, barStart, barEnd - barStart, pageSize)
-			region_map(
-				pd.pml4,
-				syscalls.MemRegion {
-					phys = barStart,
-					logical = barStart,
-					size = barEnd - barStart,
-					pageSize = pageSize,
-					flags = MMIO_FLAGS,
-				},
-				bootstrap = true,
-			)
+			for page := barStart; page < barEnd; page += lmem.page_bytes(pageSize) {
+				pmm.boot_map_page(&kernelState.pmm, pd.pml4, page, page, pageSize, MMIO_FLAGS)
+			}
 
 		}
 	}
@@ -139,6 +131,6 @@ adam_track_pages :: proc(
 ) {
 	assert(start % shared.PAGE_SIZE == 0 && end % shared.PAGE_SIZE == 0 && start <= end)
 	for page := start; page < end; page += shared.PAGE_SIZE {
-		pmm.map_page(&kernelState.pmm, pd.pml4, page, page, ._4KB, flags, bootstrap = true)
+		pmm.boot_map_page(&kernelState.pmm, pd.pml4, page, page, ._4KB, flags)
 	}
 }

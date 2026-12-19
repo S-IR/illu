@@ -14,7 +14,6 @@ PMM :: struct #all_or_none {
 	bootAllocNextPage: u64,
 	kernelPML4:        u64,
 	kernelImg:         elf.ElfImage,
-	kernelGlobalFlag:  lmem.PageFlags,
 	pages1GB:          bool,
 	runPhys, runBytes: u64,
 }
@@ -30,8 +29,6 @@ mem_init :: proc(
 	adamImg: elf.ElfImage,
 	reserved: [][]byte,
 	kernelBytes: u64,
-	globalKernel: bool,
-	has1GBPages: bool,
 ) {
 
 	assert(memoryMapDescSize != 0, "mem_init: zero descriptor size")
@@ -59,9 +56,9 @@ mem_init :: proc(
 		}
 		if !is_good_ram(desc.Type) do continue
 		print.kensure(
-			desc.PhysicalStart <= DIRECT_MAP_LIMIT &&
-			desc.NumberOfPages <= (DIRECT_MAP_LIMIT - desc.PhysicalStart) / shared.PAGE_SIZE,
-			"mem_init: ram descriptor beyond the direct map",
+			desc.PhysicalStart <= ADDRESSABLE_END &&
+			desc.NumberOfPages <= (ADDRESSABLE_END - desc.PhysicalStart) / shared.PAGE_SIZE,
+			"mem_init: ram descriptor beyond ADDRESSABLE_END",
 		)
 		end := desc.PhysicalStart + desc.NumberOfPages * shared.PAGE_SIZE
 		if end / shared.PAGE_SIZE > totalPages do totalPages = end / shared.PAGE_SIZE
@@ -138,19 +135,30 @@ mem_init :: proc(
 		refs_fill(p, base / shared.PAGE_SIZE, pages_needed(base + u64(len(r))), 1)
 	}
 
-	paging_init(
-		p,
-		kernelImg,
-		memoryMap,
-		memoryMapSize,
-		memoryMapDescSize,
-		globalKernel,
-		has1GBPages,
-	)
-	refs_fill(p, mmapStart, mmapEnd, 0)
-
 	print.serial_writeln("pmm: loaded")
 
+}
+
+firmware_reclaim :: proc(
+	p: ^PMM,
+	memoryMap: [^]uefi.EFI_MEMORY_DESCRIPTOR,
+	memoryMapSize: u64,
+	memoryMapDescSize: u64,
+	dead: []byte,
+) {
+	for i in u64(0) ..< memoryMapSize / memoryMapDescSize {
+		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
+		if desc.Type != .BootServicesCode && desc.Type != .BootServicesData do continue
+		pageStart := desc.PhysicalStart / shared.PAGE_SIZE
+		refs_fill(p, max(pageStart, 1), pageStart + desc.NumberOfPages, 0)
+	}
+	refs_fill(p, TRAMPOLINE_PHYS / shared.PAGE_SIZE, TRAMPOLINE_PHYS / shared.PAGE_SIZE + 1, 1)
+
+	for r in ([][]byte{dead, mem.byte_slice(memoryMap, int(memoryMapSize))}) {
+		base := u64(uintptr(raw_data(r)))
+		assert(base % shared.PAGE_SIZE == 0)
+		refs_fill(p, base / shared.PAGE_SIZE, pages_needed(base + u64(len(r))), 0)
+	}
 }
 
 refs_fill :: proc "contextless" (p: ^PMM, start, end: u64, value: u32) {
@@ -186,21 +194,25 @@ mmap_desc :: #force_inline proc(
 	)
 }
 map_kernel_mmio :: proc(p: ^PMM, phys, size: u64, pageSize: lmem.PageSize) {
+
 	print.kensure(
-		size <= DIRECT_MAP_LIMIT && phys <= DIRECT_MAP_LIMIT - size,
-		"map_kernel_mmio: range beyond the direct map",
+		size <= ADDRESSABLE_END && phys <= ADDRESSABLE_END - size,
+		"map_kernel_mmio: range beyond the ADDRESSABLE_END",
 	)
 	pageBytes := lmem.page_bytes(pageSize)
+	assert(phys % pageBytes == 0)
+	assert(size % pageBytes == 0)
+
 	for offset: u64 = 0; offset < size; offset += pageBytes {
-		assert(slot_available(p.kernelPML4, KERNEL_DIRECT_MAP + phys + offset, pageSize))
-		map_page(
+		assert(slot_available(p.kernelPML4, phys + offset, pageSize))
+		boot_map_page(
 			p,
 			p.kernelPML4,
 			phys + offset,
-			KERNEL_DIRECT_MAP + phys + offset,
+			phys + offset,
 			pageSize,
-			lmem.PageFlags{.Present, .Write, .NX, .PCD, .PWT} + p.kernelGlobalFlag,
-			bootstrap = true,
+			lmem.PageFlags{.Present, .Write, .NX, .PCD, .PWT},
 		)
 	}
+
 }

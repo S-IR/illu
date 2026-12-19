@@ -142,7 +142,6 @@ cpuid_enable_fsgsbase :: proc "contextless" () {
 
 CR0_NE :: u64(1) << 5
 CR0_WP :: u64(1) << 16
-CR4_PGE_BIT :: u64(1) << 7
 CR4_SMEP_BIT :: u64(1) << 20
 
 
@@ -158,7 +157,7 @@ cpuid_structured_ebx_bit :: proc "contextless" (bit: u32) -> bool {
 cpu_enable_kernel_protections :: proc "contextless" () {
 	SMEP_CPUID_BIT :: 7
 	ah.write_cr0(ah.read_cr0() | CR0_NE)
-	cr4 := ah.read_cr4() | CR4_PGE_BIT
+	cr4 := ah.read_cr4()
 	if cpuid_structured_ebx_bit(SMEP_CPUID_BIT) do cr4 |= CR4_SMEP_BIT
 	ah.write_cr4(cr4)
 }

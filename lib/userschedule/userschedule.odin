@@ -1,5 +1,20 @@
 package userschedule
 
+import "../shared"
+import "core:mem"
+
+KERNEL_STACK_PER_CPU_SIZE :: 16 * mem.Kilobyte
+IST_STACK_SIZE :: 8 * mem.Kilobyte
+#assert(KERNEL_STACK_PER_CPU_SIZE % shared.PAGE_SIZE == 0)
+#assert(IST_STACK_SIZE % shared.PAGE_SIZE == 0)
+
+CpuStack :: struct {
+	guardLow: [shared.PAGE_SIZE]byte,
+	kernel:   [KERNEL_STACK_PER_CPU_SIZE]byte,
+	guardMid: [shared.PAGE_SIZE]byte,
+	ist:      [IST_STACK_SIZE]byte,
+}
+#assert(size_of(CpuStack) % shared.PAGE_SIZE == 0)
 
 SaveControl :: bit_field u64 {
 	restoring: bool | 1,

@@ -1,5 +1,6 @@
 package kernel
 import "../lib/lmem"
+import "../lib/shared"
 import "../lib/syscalls"
 import "../lib/userschedule"
 import "base:intrinsics"
@@ -66,19 +67,21 @@ region_mappable :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool
 	return true
 }
 
-region_map :: proc(pml4: u64, r: syscalls.MemRegion, bootstrap := false) {
+region_map :: proc(pml4: u64, r: syscalls.MemRegion, tables: ^[]u64) -> shared.Error {
 	pageBytes := lmem.page_bytes(r.pageSize)
 	for offset := u64(0); offset < r.size; offset += pageBytes {
-		pmm.map_page(
+		err := pmm.map_page(
 			&kernelState.pmm,
 			pml4,
 			r.phys + offset,
 			r.logical + offset,
 			r.pageSize,
 			r.flags,
-			bootstrap,
+			tables,
 		)
+		if err != .None do return err
 	}
+	return .None
 }
 
 

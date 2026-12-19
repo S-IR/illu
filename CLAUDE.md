@@ -12,6 +12,7 @@ BE WAY WAY WAY LESS VERBOSE
 read the mds in the root dir of this project
 ALL claude memory / context for this project goes in .md files in the root dir of this project (claude-memory.md). never write hidden memory or context files anywhere else.
 I do decisions about where to go. you only implement or help me implement. if you stumble on having to decide what kind of logic to write and you are not sure you ask me.
+If you are not certain about something that you want to do or something that you are stating, say that you are not certain
 
 # CODE STANDARDS
 

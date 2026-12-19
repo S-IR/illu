@@ -3,6 +3,7 @@ import ah "../../asm_helpers"
 import "../../lib/elf"
 import "../../lib/lmem"
 import "../../lib/shared"
+import "../../lib/userschedule"
 import "../../uefi"
 import "../print"
 import "core:mem"
@@ -26,27 +27,24 @@ paging_init :: proc(
 	memoryMap: [^]uefi.EFI_MEMORY_DESCRIPTOR,
 	memoryMapSize: u64,
 	memoryMapDescSize: u64,
-	globalKernel: bool,
+	stacks: []userschedule.CpuStack,
 	has1GBPages: bool,
 ) {
+	holeStart := u64(uintptr(raw_data(stacks)))
+	holeEnd := holeStart + u64(len(stacks) * size_of(userschedule.CpuStack))
+	assert(holeStart < holeEnd)
+	assert(holeStart % shared.PAGE_SIZE == 0)
+	assert(holeEnd % shared.PAGE_SIZE == 0)
+
 	p.kernelImg = kernelImg
-	p.kernelGlobalFlag = {.Global} if globalKernel else {}
 	p.pages1GB = has1GBPages
 
 	enable_nxe()
 	p.kernelPML4 = boot_alloc(p, limitPhys = u64(4) * u64(mem.Gigabyte))
 	print.kensure(p.kernelPML4 != 0, "paging_init: no page below 4 GiB for kernel PML4")
 
-	map_kernel_image(p, p.kernelPML4, bootstrap = true)
-	map_page(
-		p,
-		p.kernelPML4,
-		TRAMPOLINE_PHYS,
-		TRAMPOLINE_PHYS,
-		._4KB,
-		{.Present, .Write},
-		bootstrap = true,
-	)
+	map_kernel_image(p, p.kernelPML4)
+	boot_map_page(p, p.kernelPML4, TRAMPOLINE_PHYS, TRAMPOLINE_PHYS, ._4KB, {.Present, .Write})
 	entryCount := memoryMapSize / memoryMapDescSize
 	for i in 0 ..< entryCount {
 		desc := mmap_desc(memoryMap, memoryMapDescSize, i)
@@ -56,26 +54,29 @@ paging_init :: proc(
 		end := desc.PhysicalStart + desc.NumberOfPages * shared.PAGE_SIZE
 		assert(end / shared.PAGE_SIZE <= p.totalPages)
 		for addr < end {
-			size := largest_page_fitting(p, p.kernelPML4, addr, end)
+			if holeStart <= addr && addr < holeEnd {
+				addr = holeEnd
+				continue
+			}
+			fillEnd := holeStart if addr < holeStart && holeStart < end else end
+
+			size := largest_page_fitting(p, p.kernelPML4, addr, fillEnd)
 			if size != ._4KB || slot_available(p.kernelPML4, addr, ._4KB) {
-				map_page(
-					p,
-					p.kernelPML4,
-					addr,
-					addr,
-					size,
-					{.Present, .Write, .NX},
-					bootstrap = true,
-				)
+				boot_map_page(p, p.kernelPML4, addr, addr, size, {.Present, .Write, .NX})
 			}
 			addr += lmem.page_bytes(size)
 		}
 	}
+	for &s in stacks {
+		for region in ([][]byte{s.kernel[:], s.ist[:]}) {
+			start := u64(uintptr(raw_data(region)))
+			for page := start; page < start + u64(len(region)); page += shared.PAGE_SIZE {
+				boot_map_page(p, p.kernelPML4, page, page, ._4KB, {.Present, .Write, .NX})
+			}
+		}
+	}
 	ah.write_cr3(p.kernelPML4)
-	cr4 := ah.read_cr4()
-	ah.write_cr4(cr4 & ~CR4_PGE)
-	ah.write_cr4(cr4 | CR4_PGE)
-
+	ah.write_cr4(ah.read_cr4() & ~CR4_PGE)
 }
 
 largest_page_fitting :: proc "contextless" (p: ^PMM, pml4: u64, addr, end: u64) -> lmem.PageSize {
@@ -87,9 +88,9 @@ largest_page_fitting :: proc "contextless" (p: ^PMM, pml4: u64, addr, end: u64) 
 	return ._4KB
 }
 
-map_kernel_image :: proc(p: ^PMM, dstPML4: u64, bootstrap := false) {
+map_kernel_image :: proc(p: ^PMM, dstPML4: u64) {
 	for seg in p.kernelImg.segments {
-		flags := lmem.PageFlags{.Present, .NX} + p.kernelGlobalFlag
+		flags := lmem.PageFlags{.Present, .NX}
 		if .W in seg.perms do flags += {.Write}
 		if .X in seg.perms do flags -= {.NX}
 		for page := addr_round_down_to_page(seg.base); page < seg.end; page += shared.PAGE_SIZE {
@@ -97,7 +98,7 @@ map_kernel_image :: proc(p: ^PMM, dstPML4: u64, bootstrap := false) {
 				slot_available(dstPML4, page, ._4KB),
 				"map_kernel_image: two segments share a page",
 			)
-			map_page(p, dstPML4, page, page, ._4KB, flags, bootstrap)
+			boot_map_page(p, dstPML4, page, page, ._4KB, flags)
 		}
 	}
 }
@@ -120,8 +121,8 @@ map_page :: proc "contextless" (
 	phys, logical: u64,
 	size: lmem.PageSize,
 	flags: lmem.PageFlags,
-	bootstrap := false,
-) {
+	tables: ^[]u64,
+) -> shared.Error {
 	pageBytes := lmem.page_bytes(size)
 	assert_contextless(phys % pageBytes == 0 && logical % pageBytes == 0)
 	assert_contextless(.PS not_in flags)
@@ -131,13 +132,38 @@ map_page :: proc "contextless" (
 	table := ([^]u64)(uintptr(pml4Phys))
 	leafShift := leaf_shift(size)
 	for shift := PT_SHIFT_PML4; shift > leafShift; shift -= 9 {
-		table = ensure_table(p, table, (logical >> shift) & PT_INDEX_MASK, bootstrap)
+		next, err := ensure_table(table, (logical >> shift) & PT_INDEX_MASK, tables)
+		if err != .None do return err
+		table = next
 	}
 	idx := (logical >> leafShift) & PT_INDEX_MASK
 	assert_contextless(.Present not_in transmute(lmem.PageFlags)table[idx])
 	leafFlags := flags + {.Present}
 	if size != ._4KB do leafFlags += {.PS}
 	table[idx] = phys | transmute(u64)leafFlags
+	return .None
+}
+
+boot_map_page :: proc(
+	p: ^PMM,
+	pml4Phys: u64,
+	phys, logical: u64,
+	size: lmem.PageSize,
+	flags: lmem.PageFlags,
+) {
+	MAX_MISSING_TABLES :: 3
+	storage: [1]u64
+	tables: []u64
+	for _ in 0 ..= MAX_MISSING_TABLES {
+		err := map_page(p, pml4Phys, phys, logical, size, flags, &tables)
+		assert(len(tables) == 0)
+		if err == .None do return
+		assert(err == .NoTablePage)
+		storage[0] = boot_alloc(p)
+		print.kensure(storage[0] != 0, "boot_map_page: out of page-table memory")
+		tables = storage[:]
+	}
+	unreachable()
 }
 
 unmap_page :: proc "contextless" (pml4Phys, logical: u64, size: lmem.PageSize) -> bool {
@@ -206,18 +232,21 @@ table_empty :: proc "contextless" (entry: u64, level: int) -> bool {
 }
 
 ensure_table :: #force_inline proc "contextless" (
-	p: ^PMM,
 	parent: [^]u64,
 	index: u64,
-	bootstrap: bool,
-) -> [^]u64 {
+	tables: ^[]u64,
+) -> ([^]u64, shared.Error) {
+	assert_contextless(index < PT_ENTRIES)
 	assert_contextless(.PS not_in transmute(lmem.PageFlags)parent[index])
 	if .Present not_in transmute(lmem.PageFlags)parent[index] {
-		page := boot_alloc(p) if bootstrap else alloc_zeroed(p, shared.PAGE_SIZE)
-		if page == 0 do panic_contextless("ensure_table: out of page-table memory")
+		if len(tables^) == 0 do return nil, .NoTablePage
+		page := tables[0]
+		tables^ = tables[1:]
+		assert_contextless(page != 0 && page % shared.PAGE_SIZE == 0)
+		mem.zero(rawptr(uintptr(page)), shared.PAGE_SIZE)
 		parent[index] = page | transmute(u64)lmem.PageFlags{.Present, .Write, .User}
 	}
-	return ([^]u64)(uintptr(parent[index] & ENTRY_ADDR_MASK))
+	return ([^]u64)(uintptr(parent[index] & ENTRY_ADDR_MASK)), .None
 }
 
 boot_alloc :: proc "contextless" (
