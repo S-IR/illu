@@ -10,3 +10,5 @@ firmware/
 .agents/
 
 wine/
+prove/odin-c-bindgen/
+prove/zydis-build/

@@ -57,4 +57,12 @@ Error :: enum u64 {
 	RingFull,
 	Busy,
 	NoTablePage,
+
+	//Elf
+	ElfTooSmallFile = 0x500,
+	ElfNotValid,
+	ElfNot64Bit,
+	ElfNotLittleEndian,
+	ElfWrongMachine,
+	ElfDidNotFindFn,
 }

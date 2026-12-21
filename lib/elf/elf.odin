@@ -139,3 +139,36 @@ RelaType :: enum u32 {
 rela_type :: proc "contextless" (rInfo: Xword) -> RelaType {
 	return RelaType(u32(rInfo & 0xFFFF_FFFF))
 }
+
+
+ElfShdr :: struct #packed {
+	name:      u32,
+	type:      u32,
+	flags:     u64,
+	addr:      u64,
+	offset:    u64,
+	size:      u64,
+	link:      u32,
+	info:      u32,
+	addrAlign: u64,
+	entSize:   u64,
+}
+
+#assert(size_of(ElfShdr) == 64)
+
+ElfSym :: struct #packed {
+	name:  u32,
+	info:  byte,
+	other: byte,
+	shndx: u16,
+	value: u64,
+	size:  u64,
+}
+#assert(size_of(ElfSym) == 24)
+
+SHT_SYMTAB :: 2
+SHT_STRTAB :: 3
+SHT_NOBITS :: 8
+STT_FUNC :: 2
+SHN_UNDEF :: 0
+SHN_LORESERVE :: 0xff00

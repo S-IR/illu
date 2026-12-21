@@ -1,0 +1,48 @@
+inputs = [
+	"../zydis/include/Zydis/Decoder.h"
+	"../zydis/include/Zydis/DecoderTypes.h"
+	"../zydis/include/Zydis/SharedTypes.h"
+	"../zydis/include/Zydis/MetaInfo.h"
+	"../zydis/include/Zydis/Mnemonic.h"
+	"../zydis/include/Zydis/Register.h"
+	"../zydis/include/Zydis/ShortString.h"
+	"../zydis/include/Zydis/Generated"
+	"../zydis/dependencies/zycore/include/Zycore/Types.h"
+	"../zydis/dependencies/zycore/include/Zycore/Status.h"
+]
+output_folder = "../zydis-odin"
+package_name = "zydis"
+imports_file = "imports.inc"
+remove_enum_members = [
+	"*_REQUIRED_BITS"
+]
+remove = [
+	"ZYAN_STATUS_SUCCESS"
+	"ZYAN_STATUS_FAILED"
+	"ZYAN_STATUS_TRUE"
+	"ZYAN_STATUS_FALSE"
+	"ZYAN_STATUS_INVALID_ARGUMENT"
+	"ZYAN_STATUS_INVALID_OPERATION"
+	"ZYAN_STATUS_ACCESS_DENIED"
+	"ZYAN_STATUS_NOT_FOUND"
+	"ZYAN_STATUS_OUT_OF_RANGE"
+	"ZYAN_STATUS_INSUFFICIENT_BUFFER_SIZE"
+	"ZYAN_STATUS_NOT_ENOUGH_MEMORY"
+	"ZYAN_STATUS_BAD_SYSTEMCALL"
+	"ZYAN_STATUS_OUT_OF_RESOURCES"
+	"ZYAN_STATUS_MISSING_DEPENDENCY"
+	"ZYAN_STATUS_ARG_NOT_UNDERSTOOD"
+	"ZYAN_STATUS_TOO_FEW_ARGS"
+	"ZYAN_STATUS_TOO_MANY_ARGS"
+	"ZYAN_STATUS_ARG_MISSES_VALUE"
+	"ZYAN_STATUS_REQUIRED_ARG_MISSING"
+]
+clang_include_paths = [
+	"../zydis/include"
+	"../zydis/dependencies/zycore/include"
+	"/usr/lib/clang/23/include"
+]
+clang_defines = {
+	"ZYDIS_STATIC_BUILD" = ""
+	"ZYCORE_STATIC_BUILD" = ""
+}

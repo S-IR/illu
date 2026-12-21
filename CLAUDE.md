@@ -43,3 +43,5 @@ If you are not certain about something that you want to do or something that you
 
 Never recommend least-work-now options that cost perf or break design long term
 THIS CONTEXT IN THIS FILE IS RELALY IMPORTANT ALWAYS FOLLOW IT TO THE TEETH
+
+it is ESSENTIAL for our proof workflow to both be thorough (give us guarantees that we don't have bugs) and be pragmantic (as easy and fast to use as possible)
