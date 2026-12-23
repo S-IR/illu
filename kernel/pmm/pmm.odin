@@ -166,6 +166,13 @@ refs_fill :: proc "contextless" (p: ^PMM, start, end: u64, value: u32) {
 	for &r in p.refs[start:end] do r = value
 }
 
+free_pages :: proc "contextless" (p: ^PMM, phys, bytes: u64) {
+	assert_contextless(phys != 0 && phys % shared.PAGE_SIZE == 0)
+	assert_contextless(bytes != 0 && bytes % shared.PAGE_SIZE == 0)
+	first := phys / shared.PAGE_SIZE
+	refs_fill(p, first, first + bytes / shared.PAGE_SIZE, 0)
+}
+
 pages_needed :: proc "contextless" (bytes: u64) -> u64 {
 	return (bytes + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE
 }

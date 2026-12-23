@@ -19,6 +19,7 @@ lapic_init :: proc() {
 	idt_set_entry(VECTOR_APIC_LINT0, u64(ah.apic_stub_table[3]))
 	idt_set_entry(VECTOR_APIC_LINT1, u64(ah.apic_stub_table[4]))
 	idt_set_entry(VECTOR_APIC_IPI, u64(ah.apic_stub_table[5]))
+	idt_set_entry(VECTOR_APIC_SPURIOUS, u64(ah.apic_stub_table[6]))
 
 	// ─── TSC calibration using your existing pit_delay_us ───
 	calibrationMs := u64(10)
@@ -51,8 +52,6 @@ lapic_enable_x2apic :: proc() {
 
 lapic_enable_percpu :: proc() {
 	lapic_enable_x2apic()
-	VECTOR_APIC_SPURIOUS :: 0xFF
-
 	svr := SvrRegister {
 		vector = VECTOR_APIC_SPURIOUS,
 		enable = true,
@@ -85,6 +84,7 @@ VECTOR_APIC_THERMAL :: 0xF2
 VECTOR_APIC_LINT0 :: 0xF3
 VECTOR_APIC_LINT1 :: 0xF4
 VECTOR_APIC_IPI :: 0xF5
+VECTOR_APIC_SPURIOUS :: 0xFF
 
 ApicBaseFlag :: enum u64 {
 	BSP  = 8,

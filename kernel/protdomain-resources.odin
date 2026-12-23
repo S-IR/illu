@@ -13,7 +13,7 @@ user_copy_in_NO_LOCK :: proc "contextless" (
 	src: u64,
 ) -> bool {
 	bytes := u64(len(dst) * size_of(T))
-	if !user_mapped_range_accessible_NO_LOCK(domain, src, bytes, false) do return false
+	if !user_range_accessible_NO_LOCK(domain, src, bytes, false) do return false
 	mem.copy(raw_data(dst), rawptr(uintptr(src)), int(bytes))
 	return true
 }
@@ -23,8 +23,37 @@ user_copy_out_NO_LOCK :: proc "contextless" (
 	src: []$T,
 ) -> bool {
 	bytes := u64(len(src) * size_of(T))
-	if !user_mapped_range_accessible_NO_LOCK(domain, dst, bytes, true) do return false
+	if !user_range_accessible_NO_LOCK(domain, dst, bytes, true) do return false
 	mem.copy(rawptr(uintptr(dst)), raw_data(src), int(bytes))
+	return true
+}
+
+user_leaf_at_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, addr: u64) -> (leaf: pmm.Leaf, ok: bool) {
+	if addr >= USER_ADDR_END do return {}, false
+	leaf = pmm.leaf_find(domain.pml4, addr) or_return
+	return leaf, .User in leaf.flags && leaf.phys == addr & ~(leaf.bytes - 1)
+}
+user_range_accessible_NO_LOCK :: proc "contextless" (
+	domain: ^ProtectionDomain,
+	addr, size: u64,
+	write: bool,
+) -> bool {
+	end, overflow := intrinsics.overflow_add(addr, size)
+	if size == 0 || overflow do return false
+	for at := addr; at < end; {
+		leaf := user_leaf_at_NO_LOCK(domain, at) or_return
+		if write && .Write not_in leaf.flags do return false
+		at = leaf.phys + leaf.bytes
+	}
+	return true
+}
+region_grantable_NO_LOCK :: proc "contextless" (owner: ^ProtectionDomain, r: syscalls.MemRegion) -> bool {
+	assert_contextless(mem_region_valid(r))
+	for at := r.phys; at < r.phys + r.size; {
+		leaf := user_leaf_at_NO_LOCK(owner, at) or_return
+		if !region_flags_grantable(r.flags, leaf.flags) do return false
+		at = leaf.phys + leaf.bytes
+	}
 	return true
 }
 
@@ -41,12 +70,13 @@ page_size_usable :: proc "contextless" (size: lmem.PageSize) -> bool {
 }
 
 mem_region_valid :: proc "contextless" (r: syscalls.MemRegion) -> bool {
+	if .Present not_in r.flags || .PS in r.flags || .Global in r.flags do return false
+	return mem_region_range_valid(r)
+}
+mem_region_range_valid :: proc "contextless" (r: syscalls.MemRegion) -> bool {
 	if r.size == 0 do return false
-	if .PS in r.flags || .Global in r.flags do return false
 	_, physOverflow := intrinsics.overflow_add(r.phys, r.size)
 	if physOverflow do return false
-
-	if .Present not_in r.flags do return .User not_in r.flags && r.logical == r.phys
 
 	if !page_size_usable(r.pageSize) do return false
 	logicalEnd, logicalOverflow := intrinsics.overflow_add(r.logical, r.size)
@@ -65,6 +95,33 @@ region_mappable :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool
 		if !pmm.slot_available(pml4, r.logical + offset, r.pageSize) do return false
 	}
 	return true
+}
+
+region_tables_needed :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> (needed: u64) {
+	pageBytes := lmem.page_bytes(r.pageSize)
+	previous := pmm.NO_PREVIOUS_PAGE
+	for logical := r.logical; logical < r.logical + r.size; logical += pageBytes {
+		needed += pmm.page_tables_needed(pml4, logical, previous, r.pageSize)
+		previous = logical
+	}
+	return needed
+}
+
+region_mapped :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool {
+	pageBytes := lmem.page_bytes(r.pageSize)
+	for offset := u64(0); offset < r.size; offset += pageBytes {
+		leaf := pmm.leaf_find(pml4, r.logical + offset) or_return
+		if .User not_in leaf.flags || leaf.bytes != pageBytes || leaf.phys != r.phys + offset do return false
+	}
+	return true
+}
+
+region_unmap :: proc(pml4: u64, r: syscalls.MemRegion) {
+	pageBytes := lmem.page_bytes(r.pageSize)
+	for offset := u64(0); offset < r.size; offset += pageBytes {
+		unmapped := pmm.unmap_page(pml4, r.logical + offset, r.pageSize)
+		assert(unmapped)
+	}
 }
 
 region_map :: proc(pml4: u64, r: syscalls.MemRegion, tables: ^[]u64) -> shared.Error {

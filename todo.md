@@ -1,30 +1,5 @@
 # todo
 
-## Grants: fixed per-cpu arrays (decided 2026-12-19, not started)
-
-No heap in grants. Cap 4096 grants per cpu.
-
-1. grant.odin: `MAX_GRANTS_PER_CPU :: 4096`.
-2. cpu.odin CpuState: add
-   - `grants: [dynamic; MAX_GRANTS_PER_CPU]CpuGrant`
-   - `sleepers: [dynamic; MAX_GRANTS_PER_CPU]SleepingGrant`
-   - CpuState grows by a few hundred KB per cpu (in the run). Check size_of(CpuState).
-3. lib/shared/error.odin: add `CpuFull` after `NoTablePage`.
-4. Invariant per cpu: `len(grants) + len(sleepers) + (current with weight > 0 ? 1 : 0) <= MAX_GRANTS_PER_CPU`.
-   - grant_spawn is the only place that adds a grant: check under the cpu lock, return `.CpuFull`.
-   - Moves between arrays (wake, switch_out, requeue) can never fail: assert, no kensure.
-5. grant_enqueue: `ok := inject_at(&cpu.grants, low, grant)`, `assert(ok)`, returns nothing.
-6. grant_switch_out: `n := append(&cpu.sleepers, SleepingGrant{...})`, `assert(n == 1)`.
-7. grant_wake_locked: drop the kensure, call grant_enqueue directly.
-8. Delete `grantCpus`. Replace with `grant_find_locked(cpu, domain) != nil` under the cpu lock:
-   - grant_spawn: "already on cpu" check moves inside the cpu-lock block, with the cap check.
-   - grant_edit: lock cpu, `if grant_find_locked(...) == nil do return .NotOnCpu`.
-   - grant_kill_all: for every cpu, lock, if found grant_kill_locked.
-   - grant_kill_locked: delete bit_array.unset + its assert.
-9. Guards: the arrays are inside CpuState, so `mem.ptr_to_bytes(cpu)` covers them. Remove the `slice_to_bytes(cpu.grants[:])` / `slice_to_bytes(cpu.sleepers[:])` entries. Not certain how the guards are used: check.
-
-Odin runtime (checked): inject_at returns `ok: bool`, append returns `num_appended: int`, pop / ordered_remove / unordered_remove all support `[dynamic; N]`.
-
 ## Kernel memory refactor (goal)
 
 No hidden kernel allocation after adam starts. Every memory the kernel needs is given by the caller: prot domains, their page tables, rings, contract rules.
@@ -38,11 +13,23 @@ pmm.map_page already takes caller-given `tables: ^[]u64`.
 - Destroy: the domain object, pml4 and table pages get freed like anything else.
 - Table pages: the kernel counts how many it needs first.
 - Handle check: the kernel walks the caller's page tables, the domain pointer's page must be present with U=0, plus the magic. Domain objects are mapped U=0 in the tables of domains allowed to use them.
+- Kernel cr3: never by default, only in the syscalls listed below (user: "in the very specific those syscalls not default"). A domain's own object, pml4 and table pages are mapped U=0 in itself, so checks on the caller need no switch.
 - Kernel mappings in a domain's tables: only what the kernel needs by default (kernel image, run, kernel stacks, the domain's own memory). Syscalls that touch memory the caller doesn't map switch to kernel cr3: ring_submit / ring_reap / ring_cq_drain, contract_memory_access, prot domain create / edit / destroy, grant_spawn (walks target tables). grant_wake_locked / sleep_target already run on kernel cr3 (grant_loop).
+
+## Decided (2026-12-23)
+
+- `refs[page]` = how many use the page: one per pml4 entry that maps it, plus one per use by the kernel. 0 = free. Programs read it, read only.
+- Getting memory: the program picks a free page and asks for it. `ProtDomainEdit` op `Claim`: refs 0 to 1, zeroed, mapped. There is no MMap syscall.
+- Memory for kernel objects (domain, page tables, ring, contract): the program passes the address of free pages. The kernel claims them and gives back what it did not use.
+- The object's page is mapped U=0 in the caller. Its pointer is the handle.
+- Contracts: the rules do math on the address being accessed and get a page address. The caller needs read or write on that page in its own pml4. There is no byte range concept in the rules. Needs `Mul` and `Div` ops (divide by 0 = deny).
+- A contract's rules live in a given page. Whoever has that page mapped U=0 can use the contract.
 
 ## Open decisions
 
-1. Taking given pages away from the caller: a page that becomes a page table / domain object must be unmapped from the caller, else the caller writes PTEs and maps any memory. Costs a TLB shootdown on the caller.
-2. Handle check hole: kernel stacks are also U=0 and hold user-chosen bytes (regionsBuf from user_copy_in, never zeroed). A pointer into a kernel stack could pass "U=0 + magic". The kernel must also know the page is a domain-object page. How? (Not certain programs can learn stack addresses.)
-3. Held-but-unmapped ranges (mem_region_valid allows non-Present regions): if the page tables hold the perms, how is such a range recorded?
-4. Other hidden allocs to move to caller memory: syscall_mmap (pmm.alloc_zeroed no longer exists), ring create (slots, freeTokens, rules), contract rules (were in res.contract; syscall_contract_create missing).
+1. Handle check hole: kernel stacks are also U=0 and hold user-chosen bytes (regionsBuf from user_copy_in, never zeroed). A pointer into a kernel stack could pass "U=0 + magic". The kernel must also know the page is a domain-object page. How? (Not certain programs can learn stack addresses.) Code today: a handle inside the kernel image, the run or the kernel stacks is refused (`kernel_memory_contains`), and the magic can never look like a page table entry. The user has not confirmed this.
+2. Held-but-unmapped ranges (mem_region_valid allows non-Present regions): if the page tables hold the perms, how is such a range recorded?
+3. A sleeping grant's watched address is still read by the kernel after the domain lost the page. Idea: the sleep counts in `refs`, so the page can't be given to somebody else while a grant sleeps on it.
+4. Fake handles out of given pages: contract rules and ring tokens are bytes the user chose, in pages mapped U=0. A page of them could pass as a domain handle. Proposal: every kernel object starts with a magic the kernel writes, and only the object's first page is mapped U=0 in domains.
+
+Not written yet: the fns in kernel/undecided.odin (they refuse for now).

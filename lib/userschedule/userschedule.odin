@@ -35,6 +35,8 @@ UserSaveArea :: struct #align (64) {
 	control:                               SaveControl,
 	xsaveMask:                             u64,
 	faultVector, faultError, faultAddress: u64,
+	fsBase:                                u64,
+	_:                                     [7]u64,
 	xsave:                                 [XSAVE_AREA_BYTES]u8,
 }
 
@@ -46,7 +48,8 @@ UserSaveArea :: struct #align (64) {
 #assert(offset_of(UserSaveArea, gsBase) == 144)
 #assert(offset_of(UserSaveArea, control) == 152)
 #assert(offset_of(UserSaveArea, xsaveMask) == 160)
-#assert(offset_of(UserSaveArea, xsave) == 192)
+#assert(offset_of(UserSaveArea, fsBase) == 192)
+#assert(offset_of(UserSaveArea, xsave) == 256)
 #assert(offset_of(UserSaveArea, xsave) % 64 == 0)
 #assert(XSAVE_AREA_BYTES % 64 == 0)
 #assert(offset_of(UserSaveArea, faultVector) == 168)

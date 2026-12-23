@@ -57,6 +57,7 @@ Error :: enum u64 {
 	RingFull,
 	Busy,
 	NoTablePage,
+	CpuFull,
 
 	//Elf
 	ElfTooSmallFile = 0x500,

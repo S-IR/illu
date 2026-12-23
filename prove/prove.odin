@@ -1,93 +1,157 @@
 package prove
 
-import elf "../lib/elf"
 import "core:fmt"
 import "core:os"
+import "core:slice"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import "core:time"
 import zydis "zydis-odin"
 
-ZYAN_STATUS_ERROR_BIT :: 0x80000000
 Verdict :: enum {
 	Unknown,
 	Proven,
 	Fail,
 }
-main :: proc() {
-	if len(os.args) != 2 do panic("usage: prove <executable>")
-	exePath := os.args[1]
-
-	file, readErr := os.read_entire_file(exePath, context.allocator)
-	if readErr != nil do panic(os.error_string(readErr))
-
-	decoder: zydis.ZydisDecoder
-	initStatus := zydis.ZydisDecoderInit(&decoder, .LONG_64, ._64)
-	if initStatus & ZYAN_STATUS_ERROR_BIT != 0 do panic(fmt.tprintf("ZydisDecoderInit: %x", initStatus))
-
-	specs := [?]proc() -> Spec{prove_less_than_100}
-	for make_spec in specs {
-		spec := make_spec()
-		code, addr, findErr := elf.find_fn(file, spec.fn)
-		if findErr != .None do panic(fmt.tprintf("find_fn %s: %v", spec.fn, findErr))
-		fmt.println(spec.fn)
-		fmt.println(spec_check(&decoder, spec, code, addr))
-
-	}
-
+Report :: struct {
+	name:     string,
+	entry:    u64,
+	verdict:  Verdict,
+	message:  string,
+	took:     time.Duration,
+	finished: sync.Sema,
+	target:         string,
+	stackIsPrivate: bool,
+	theorem:        Maybe(Theorem),
+	notReusable:    string,
+	reused:         []string,
+	progress:       Progress,
+	waitsFor:       ^Report,
+}
+Progress :: enum {
+	Waiting,
+	Running,
+	Done,
+}
+Run :: struct {
+	decoder: zydis.ZydisDecoder,
+	shipped: Image,
+	harness: Image,
+	reports: [dynamic]Report,
+	lock:     sync.Mutex,
+	someDone: sync.Cond,
 }
 
-spec_check :: proc(decoder: ^zydis.ZydisDecoder, spec: Spec, code: []byte, addr: u64) -> Verdict {
-	t := table_make()
-	start := state_make(&t, addr)
-	end := start
-	result := StepResult.Continue
-	at: u64
-	for result == .Continue {
-		at = end.rip
-		off := int(end.rip - addr)
-
-		ins: zydis.ZydisDecodedInstruction
-		ops: [zydis.ZYDIS_MAX_OPERAND_COUNT]zydis.ZydisDecodedOperand
-		rest := len(code) - off
-		status := zydis.ZydisDecoderDecodeFull(
-			decoder,
-			&code[off],
-			zydis.ZyanUSize(rest),
-			&ins,
-			&ops,
-		)
-		if status & ZYAN_STATUS_ERROR_BIT != 0 do panic(fmt.tprintf("decode at %x: %x", addr + u64(off), status))
-
-		end, result = step(&t, end, ins, ops[:])
+main :: proc() {
+	if len(os.args) != 3 do panic("usage: prove <shipped executable> <harness executable>")
+	start := time.tick_now()
+	run: Run
+	initStatus := zydis.ZydisDecoderInit(&run.decoder, .LONG_64, ._64)
+	if initStatus & ZYAN_STATUS_ERROR_BIT != 0 do panic(fmt.tprintf("ZydisDecoderInit: %x", initStatus))
+	run.shipped = image_load(os.args[1], SHIPPED_BASE)
+	run.harness = image_load(os.args[2], HARNESS_BASE)
+	for fn in run.harness.fns {
+		if !strings.has_prefix(fn.name, "prove_") || strings.contains(fn.name, ".") do continue
+		target, stackIsPrivate := harness_target(&run.decoder, &run.harness, fn.code, fn.addr)
+		append(&run.reports, Report{name = fn.name, entry = fn.addr, target = target, stackIsPrivate = stackIsPrivate})
 	}
-	if result == .Unknown do return .Unknown
 
-	goal := spec.goal(&t, start, end)
-	assert(t.nodes[goal].width == 1)
+	threads := make([]^thread.Thread, min(len(run.reports), os.get_processor_core_count()))
+	for &t in threads do t = thread.create_and_start_with_poly_data(&run, run_harnesses)
 
-	c := cnf_make()
-	bits := blast(&c, &t, goal)
-	cnf_add(&c, lit_not(bits[goal][0]))
+	allProven := len(run.reports) > 0
+	for &report in run.reports {
+		sync.sema_wait(&report.finished)
+		fmt.printfln("%-8v%-32s%8.2f ms", report.verdict, report.name, time.duration_milliseconds(report.took))
+		if report.verdict != .Proven do fmt.printfln("    %s", report.message)
+		for name in report.reused do fmt.printfln("    relies on %s", name)
+		if report.notReusable != "" do fmt.printfln("    not reusable: %s", report.notReusable)
+		if report.verdict != .Proven do allProven = false
+	}
+	fmt.printfln("total %.2f ms", time.duration_milliseconds(time.tick_since(start)))
+	if !allProven do os.exit(1)
+}
+run_harnesses :: proc(run: ^Run) {
+	for &report in run.reports {
+		sync.lock(&run.lock)
+		isMine := report.progress == .Waiting
+		if isMine do report.progress = .Running
+		sync.unlock(&run.lock)
+		if isMine do report_fill(run, &report)
+	}
+}
+report_fill :: proc(run: ^Run, report: ^Report) {
+	start := time.tick_now()
+	report_prove(run, report)
+	report.took = time.tick_since(start)
+	sync.lock(&run.lock)
+	report.progress = .Done
+	sync.cond_broadcast(&run.someDone)
+	sync.unlock(&run.lock)
+	sync.sema_post(&report.finished)
+}
 
-	s := solver_make(c)
-	if !solver_solve(&s) do return .Proven
-
-	vars: [len(Reg) + 1]u64
-	for node, idx in t.nodes {
-		if node.op != .Var do continue
-		for lit, i in bits[idx] {
-
-			if lit_value(&s, lit) == .True {
-				vars[node.value] |= 1 << uint(i)
-			}
+Attempt :: struct {
+	isReusing, isCareful: bool,
+}
+report_prove :: proc(run: ^Run, report: ^Report) {
+	whyNotReusable: string
+	for attempt in ([]Attempt{{true, true}, {true, false}, {false, false}}) {
+		p := prover_make(run, report, attempt.isReusing, attempt.isCareful)
+		verdict, message := prove(&p)
+		report.verdict = verdict
+		if verdict != .Unknown || !attempt.isCareful && attempt.isReusing do report.message = message
+		if report.verdict == .Fail do return
+		if report.verdict == .Unknown {
+			if attempt.isCareful do whyNotReusable = p.target.blockedBecause if p.target.blockedBecause != "" else message
+			if !attempt.isCareful && len(p.reused) == 0 && len(p.loopHeads) == 0 do return
+			continue
 		}
+		report.reused, _ = slice.map_keys(p.reused)
+		if !attempt.isCareful {
+			report.notReusable = whyNotReusable
+			return
+		}
+		if theorem, ok := theorem_make(&p); ok {
+			report.theorem = theorem
+		} else {
+			report.notReusable = p.target.blockedBecause
+		}
+		return
 	}
-	values := eval(&t, vars[:])
-	assert(values[goal] == 0)
-
-	fmt.printfln("wrong at ret %x", at)
-	for node, idx in t.nodes {
-		if node.op == .Var && bits[idx] != nil do fmt.printfln("  in  %v = %d", Reg(node.value), vars[node.value])
+}
+prove :: proc(p: ^Prover) -> (verdict: Verdict, message: string) {
+	outcome := prove_in_mode(p, .Proving)
+	if outcome == .Unknown && len(p.loopHeads) > 0 && !p.isReusing {
+		message = p.message
+		p.solver.work = 0
+		for limit in UNROLL_LIMITS {
+			p.tripLimit = limit
+			p.wasCutShort = false
+			outcome = prove_in_mode(p, .Unrolling)
+			if outcome != .Safe || !p.wasCutShort do break
+		}
+		if outcome == .Unknown || p.wasCutShort && outcome == .Safe do return .Unknown, message
 	}
-	fmt.printfln("  out Rax = %d", values[end.regs[.Rax]])
-	return .Fail
-
+	switch outcome {
+	case .Fails:
+		return .Fail, p.message
+	case .Unknown:
+		return .Unknown, p.message
+	case .Safe:
+		if !p.ranShipped do return .Unknown, "never calls the shipped executable"
+		return .Proven, ""
+	case .Restart:
+	}
+	unreachable()
+}
+prove_in_mode :: proc(p: ^Prover, mode: Mode) -> (outcome: Outcome) {
+	p.mode = mode
+	outcome = .Restart
+	for outcome == .Restart {
+		p.steps = 0
+		outcome, _ = explore(p, state_make(&p.table, &p.memory, p.entry, p.inputs), NO_LOOP)
+	}
+	return outcome
 }

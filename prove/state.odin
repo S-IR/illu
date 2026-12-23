@@ -19,51 +19,81 @@ Reg :: enum {
 	R14,
 	R15,
 }
+@(rodata)
+PARAM_REGS := [?]Reg{.Rsp, .Rdi, .Rsi, .Rdx, .Rcx, .R8, .R9}
+
+Flag :: enum {
+	Carry,
+	Zero,
+	Sign,
+	Overflow,
+}
+UNDEFINED :: NodeIdx(0)
+
+Loop :: struct {
+	head:  u64,
+	depth: int,
+}
+MAX_LOOPS :: 16
+
+FactIdx :: distinct u32
+Fact :: struct {
+	previous: FactIdx,
+	cond:     NodeIdx,
+	all:      NodeIdx,
+}
 
 State :: struct {
-	rip:  u64,
-	regs: [Reg]NodeIdx,
-	cf:   NodeIdx,
+	rip:         u64,
+	regs:        [Reg]NodeIdx,
+	flags:       [Flag]NodeIdx,
+	memory:      StoreIdx,
+	lostBelowRsp: StoreIdx,
+	facts:       FactIdx,
+	depth:       int,
+	loops:       [dynamic; MAX_LOOPS]Loop,
+	trips:       int,
+	loopsRun:    u64,
+	call:        int,
+	isInShipped: bool,
 }
 
-state_make :: proc(t: ^Table, entry: u64) -> (s: State) {
+EXIT_ADDR :: max(u64)
+
+state_make :: proc(t: ^Table, m: ^Memory, entry: u64, regs: [Reg]NodeIdx) -> (s: State) {
 	s.rip = entry
-	for &register, i in s.regs {
-		register = table_add_var(t, u64(i), 64)
-	}
-	s.cf = table_add_var(t, len(Reg), 1)
+	s.regs = regs
+	s.memory = memory_store(t, m, 0, regs[.Rsp], table_add_const(t, EXIT_ADDR, 64))
 	return s
 }
-reg_merge :: proc(t: ^Table, old, value: NodeIdx, low: u32) -> NodeIdx {
-	assert(old != 0 && value != 0)
-	nOld := t.nodes[old]
-	assert(nOld.width == 64)
-	nValue := t.nodes[value]
 
-	assert(nValue.width == 8 || nValue.width == 16 || nValue.width == 32 || nValue.width == 64)
-	assert(low == 0 || (low == 8 && nValue.width == 8))
-
-	if nValue.width >= 32 do return table_add_zext(t, value, 64)
-	merged := value
-	if low > 0 {
-		merged = table_add_concat(t, merged, table_add_extract(t, old, 0, low))
-
-	}
-	end := low + nValue.width
-	return table_add_concat(t, table_add_extract(t, old, end, nOld.width - end), merged)
+reg_var :: proc(t: ^Table, loop: u64, reg: Reg) -> NodeIdx {
+	return table_add_var(t, loop * len(Reg) + u64(reg), 64)
 }
-reg_locate :: proc(r: zydis.ZydisRegister) -> (reg: Reg, low, width: u32) {
+reg_var_loop :: proc(id: u64) -> (loop: u64) {
+	return id / len(Reg)
+}
+reg_merge :: proc(t: ^Table, old, value: NodeIdx, low: u16) -> NodeIdx {
+	assert(old != 0 && value != 0)
+	assert(t.nodes[old].width == 64)
+	width := t.nodes[value].width
+	assert(width == 8 || width == 16 || width == 32 || width == 64)
+	assert(low == 0 || (low == 8 && width == 8))
+
+	if width >= 32 do return table_add_zext(t, value, 64)
+	merged := value
+	if low > 0 do merged = table_add_concat(t, merged, table_add_extract(t, old, 0, low))
+	end := low + width
+	return table_add_concat(t, table_add_extract(t, old, end, 64 - end), merged)
+}
+reg_locate :: proc(r: zydis.ZydisRegister) -> (reg: Reg, low, width: u16, ok: bool) {
 	full := zydis.ZydisRegisterGetLargestEnclosing(.LONG_64, r)
-	assert(zydis.ZydisRegisterGetClass(full) == zydis.ZydisRegisterClass.GPR64)
+	if zydis.ZydisRegisterGetClass(full) != .GPR64 do return
 	reg = Reg(zydis.ZydisRegisterGetId(full))
 	#partial switch r {
 	case .AH, .CH, .DH, .BH:
 		low = 8
-	case:
-		low = 0
-
 	}
-	width = u32(zydis.ZydisRegisterGetWidth(.LONG_64, r))
-	return reg, low, width
-
+	width = u16(zydis.ZydisRegisterGetWidth(.LONG_64, r))
+	return reg, low, width, true
 }

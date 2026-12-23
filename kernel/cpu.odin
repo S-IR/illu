@@ -13,6 +13,7 @@ import "print"
 
 
 IA32_TSC_AUX :: u32(0xC0000103)
+IA32_FS_BASE :: u32(0xC0000100)
 IA32_GS_BASE :: u32(0xC0000101)
 IA32_KERNEL_GS_BASE :: u32(0xC0000102)
 X2APIC_MSR_APIC_ID :: u32(0x802)
@@ -38,6 +39,8 @@ CpuState :: struct #align (64) {
 	tlbAckGen:        u64,
 	pcidSeenGen:      []u64,
 	sliceArmed:       bool,
+	grants:           [dynamic; MAX_GRANTS_PER_CPU]CpuGrant,
+	sleepers:         [dynamic; MAX_GRANTS_PER_CPU]SleepingGrant,
 }
 #assert(align_of(CpuState) == 64)
 #assert(size_of(CpuState) % 64 == 0)
@@ -62,19 +65,14 @@ cpus_init :: proc(apicIds: []u32) {
 	slice.swap(apicIds, 0, bspIdx)
 	cpuCount := len(apicIds)
 
-	gdtsBytes := pmm.addr_round_up_to_page(u64(cpuCount) * size_of(GDT))
-	gdtsPhys := pmm.boot_alloc(&kernelState.pmm, gdtsBytes)
-	print.kensure(gdtsPhys != 0, "cpus_init: gdts alloc failed")
-	kernelState.gdts = ([^]GDT)(uintptr(gdtsPhys))[:cpuCount]
 	assert(len(kernelState.cpus) == cpuCount)
-	cpuEntriesBytes := pmm.addr_round_up_to_page(u64(cpuCount) * size_of(CpuEntry))
-	cpuEntriesPhys := pmm.boot_alloc(&kernelState.pmm, cpuEntriesBytes)
-	print.kensure(cpuEntriesPhys != 0, "cpus_init: cpu entries alloc failed")
-	kernelState.cpuEntries = ([^]CpuEntry)(uintptr(cpuEntriesPhys))[:cpuCount]
+	assert(len(kernelState.gdts) == cpuCount)
+	assert(len(kernelState.cpuEntries) == cpuCount)
 
 	assert(kernelState.cpuInfos != nil)
 	kernelState.cpuInfos.cpuCount = u32(cpuCount)
 	kernelState.cpuInfos.refsCount = kernelState.pmm.totalPages
+	cpu_infos_share()
 
 	for &cpu, idx in kernelState.cpus {
 		cpu_init(&cpu, apicIds[idx])
@@ -117,12 +115,6 @@ cpu_init :: proc(cpu: ^CpuState, apicId: u32) {
 	entry.kernelStackTop = u64(uintptr(&s.kernel)) + size_of(s.kernel)
 	assert(entry.kernelStackTop % 16 == 0)
 	cpu_info(cpu).apicId = apicId
-
-	if kernelState.cpuHasPCID {
-		pcidSeenGenPhys := pmm.boot_alloc(&kernelState.pmm, u64(PCID_MAX) * size_of(u64))
-		print.kensure(pcidSeenGenPhys != 0, "OOM cpu_init: pcid generations")
-		cpu.pcidSeenGen = ([^]u64)(uintptr(pcidSeenGenPhys))[:PCID_MAX]
-	}
 
 	gdt := &kernelState.gdts[idx]
 	gdt_tss_fill(gdt)
@@ -210,4 +202,20 @@ cpu_syscall_init :: proc() {
 
 cpu_infos_bytes :: proc "contextless" (count: int) -> int {
 	return size_of(userschedule.CpuInfoPage) + size_of(userschedule.CpuInfo) * count
+}
+
+cpu_infos_share :: proc() {
+	infosPhys := u64(uintptr(kernelState.cpuInfos))
+	assert(infosPhys % shared.PAGE_SIZE == 0)
+	bytes := u64(cpu_infos_bytes(len(kernelState.cpus)))
+	for offset := u64(0); offset < bytes; offset += shared.PAGE_SIZE {
+		pmm.boot_map_page(
+			&kernelState.pmm,
+			kernelState.pmm.kernelPML4,
+			infosPhys + offset,
+			userschedule.CPU_INFO_ADDR + offset,
+			._4KB,
+			{.Present, .User, .NX},
+		)
+	}
 }

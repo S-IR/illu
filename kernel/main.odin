@@ -53,10 +53,20 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 		kernelState = (^KernelState)(uintptr(bootPMM.runPhys))
 		kernelState.pmm = bootPMM
 		cpusPhys := bootPMM.runPhys + u64(layout.cpusOffset)
+		cpuEntriesPhys := bootPMM.runPhys + u64(layout.cpuEntriesOffset)
+		gdtsPhys := bootPMM.runPhys + u64(layout.gdtsOffset)
+		pcidSeenGensPhys := bootPMM.runPhys + u64(layout.pcidSeenGensOffset)
 		cpuInfosPhys := bootPMM.runPhys + u64(layout.cpuInfosOffset)
 		assert(cpusPhys % RUN_PART_ALIGN == 0)
-		assert(cpuInfosPhys % RUN_PART_ALIGN == 0)
+		assert(cpuEntriesPhys % RUN_PART_ALIGN == 0)
+		assert(gdtsPhys % RUN_PART_ALIGN == 0)
+		assert(pcidSeenGensPhys % RUN_PART_ALIGN == 0)
+		assert(cpuInfosPhys % shared.PAGE_SIZE == 0)
 		kernelState.cpus = ([^]CpuState)(uintptr(cpusPhys))[:cpuCount]
+		kernelState.cpuEntries = ([^]CpuEntry)(uintptr(cpuEntriesPhys))[:cpuCount]
+		kernelState.gdts = ([^]GDT)(uintptr(gdtsPhys))[:cpuCount]
+		pcidSeenGens := ([^]u64)(uintptr(pcidSeenGensPhys))[:cpuCount * int(PCID_MAX)]
+		for &cpu, i in kernelState.cpus do cpu.pcidSeenGen = pcidSeenGens[i * int(PCID_MAX):][:PCID_MAX]
 		kernelState.cpuInfos = (^userschedule.CpuInfoPage)(uintptr(cpuInfosPhys))
 		kernelState.pcidAllocator.next = 2
 		kernelState.cpuMeltdownVulnerable = meltdown

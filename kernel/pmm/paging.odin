@@ -88,11 +88,16 @@ largest_page_fitting :: proc "contextless" (p: ^PMM, pml4: u64, addr, end: u64) 
 	return ._4KB
 }
 
+segment_flags :: proc "contextless" (seg: elf.ElfSegment) -> lmem.PageFlags {
+	flags := lmem.PageFlags{.Present, .NX}
+	if .W in seg.perms do flags += {.Write}
+	if .X in seg.perms do flags -= {.NX}
+	return flags
+}
+
 map_kernel_image :: proc(p: ^PMM, dstPML4: u64) {
 	for seg in p.kernelImg.segments {
-		flags := lmem.PageFlags{.Present, .NX}
-		if .W in seg.perms do flags += {.Write}
-		if .X in seg.perms do flags -= {.NX}
+		flags := segment_flags(seg)
 		for page := addr_round_down_to_page(seg.base); page < seg.end; page += shared.PAGE_SIZE {
 			print.kensure(
 				slot_available(dstPML4, page, ._4KB),
@@ -101,6 +106,13 @@ map_kernel_image :: proc(p: ^PMM, dstPML4: u64) {
 			boot_map_page(p, dstPML4, page, page, ._4KB, flags)
 		}
 	}
+}
+
+pml4_share_infos :: proc "contextless" (p: ^PMM, dstPML4: u64) {
+	src := ([^]u64)(uintptr(p.kernelPML4))
+	dst := ([^]u64)(uintptr(dstPML4))
+	assert_contextless(.Present in transmute(lmem.PageFlags)src[SHARED_PML4_INDEX])
+	dst[SHARED_PML4_INDEX] = src[SHARED_PML4_INDEX]
 }
 
 leaf_shift :: #force_inline proc "contextless" (size: lmem.PageSize) -> u64 {
@@ -185,11 +197,52 @@ unmap_page :: proc "contextless" (pml4Phys, logical: u64, size: lmem.PageSize) -
 
 slot_available :: proc "contextless" (pml4Phys, logical: u64, size: lmem.PageSize) -> bool {
 	slot := slot_entry(pml4Phys, logical, size)
-	if slot == nil do return true
-	flags := transmute(lmem.PageFlags)slot^
-	if .Present not_in flags do return true
-	if .PS in flags || size == ._4KB do return false
-	return table_empty(slot^, table_level(size))
+	return slot == nil || .Present not_in transmute(lmem.PageFlags)slot^
+}
+
+NO_PREVIOUS_PAGE :: max(u64)
+page_tables_needed :: proc "contextless" (
+	pml4Phys, logical, previous: u64,
+	size: lmem.PageSize,
+) -> (
+	needed: u64,
+) {
+	assert_contextless(logical < ADDRESSABLE_END)
+	table := ([^]u64)(uintptr(pml4Phys))
+	present := pml4Phys != 0
+	leafShift := leaf_shift(size)
+	for shift := PT_SHIFT_PML4; shift > leafShift; shift -= 9 {
+		if present {
+			entry := table[(logical >> shift) & PT_INDEX_MASK]
+			flags := transmute(lmem.PageFlags)entry
+			assert_contextless(.PS not_in flags)
+			present = .Present in flags
+			table = ([^]u64)(uintptr(entry & ENTRY_ADDR_MASK))
+		}
+		if !present && logical >> shift != previous >> shift do needed += 1
+	}
+	return needed
+}
+
+ALL_FLAGS :: lmem.PageFlags{.Present, .Write, .User, .PWT, .PCD, .PS, .Global, .NX}
+Leaf :: struct {
+	phys, bytes: u64,
+	flags:       lmem.PageFlags,
+}
+leaf_find :: proc "contextless" (pml4Phys, logical: u64) -> (leaf: Leaf, found: bool) {
+	assert_contextless(logical < ADDRESSABLE_END)
+	table := ([^]u64)(uintptr(pml4Phys))
+	for shift := PT_SHIFT_PML4; shift >= PT_SHIFT_PT; shift -= 9 {
+		entry := table[(logical >> shift) & PT_INDEX_MASK]
+		flags := transmute(lmem.PageFlags)entry
+		if .Present not_in flags do return {}, false
+		if .PS in flags || shift == PT_SHIFT_PT {
+			bytes := u64(1) << shift
+			return {entry & ENTRY_ADDR_MASK & ~(bytes - 1), bytes, flags & ALL_FLAGS}, true
+		}
+		table = ([^]u64)(uintptr(entry & ENTRY_ADDR_MASK))
+	}
+	unreachable()
 }
 
 @(private)
@@ -204,31 +257,6 @@ slot_entry :: proc "contextless" (pml4Phys, logical: u64, size: lmem.PageSize) -
 		table = ([^]u64)(uintptr(entry & ENTRY_ADDR_MASK))
 	}
 	return &table[(logical >> leafShift) & PT_INDEX_MASK]
-}
-
-@(private)
-table_level :: proc "contextless" (size: lmem.PageSize) -> int {
-	switch size {
-	case ._4KB:
-		return 0
-	case ._2MB:
-		return 1
-	case ._1GB:
-		return 2
-	}
-	unreachable()
-}
-
-@(private)
-table_empty :: proc "contextless" (entry: u64, level: int) -> bool {
-	assert_contextless(level >= 1)
-	table := ([^]u64)(uintptr(entry & ENTRY_ADDR_MASK))
-	for child in table[:PT_ENTRIES] {
-		flags := transmute(lmem.PageFlags)child
-		if .Present not_in flags do continue
-		if level == 1 || .PS in flags || !table_empty(child, level - 1) do return false
-	}
-	return true
 }
 
 ensure_table :: #force_inline proc "contextless" (

@@ -81,26 +81,29 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 		}
 
 		for r in ranges {
-			end, overflow := intrinsics.overflow_add(r.phys, r.size)
-			if overflow || end > res.phys + res.size do return 0, .NotOwned
-			if .Write not_in res.flags do return 0, .NoPermission
+			if !user_range_accessible_NO_LOCK(caller, r.phys, r.size, false) do return 0, .NotOwned
+			if !user_range_accessible_NO_LOCK(caller, r.phys, r.size, true) do return 0, .NoPermission
 		}
 		for a, i in ranges do for b in ranges[i + 1:] {
 			if a.phys < b.phys + b.size && b.phys < a.phys + a.size do return 0, .InvalidRing
 		}
 	}
 
-	for &token, i in freeTokens do token = u16(i)
+	memory := ring_memory_from_caller(caller, rd) or_return
+	assert(u64(len(memory.slots)) == rd.sq.depth && u64(len(memory.freeTokens)) == rd.sq.depth)
+	for &token, i in memory.freeTokens do token = u16(i)
 
+	ring := memory.ring
 	ring.authorityPtr = (^byte)(uintptr(rd.authorityPtr))
 	ring.sq = rd.sq
 	ring.cq = rd.cq
 	ring.authoritySize = rd.authoritySize
-	ring.rules = rules
-	ring.mutable.slots = slots
-	ring.mutable.freeTokens = freeTokens
+	ring.rules = memory.rules
+	ring.mutable.slots = memory.slots
+	ring.mutable.freeTokens = memory.freeTokens
 	ring.mutable.freeCount = rd.sq.depth
 	ring.mutable.cqPhase = 1
+	return memory.handle, .None
 }
 field_fits :: proc(offset, width, size: u64) -> bool {
 	return size >= width && offset <= size - width
@@ -127,7 +130,7 @@ syscall_ring_submit :: proc(
 	total, overflow := intrinsics.overflow_mul(n, ring.sq.entrySize)
 	_, wrap := intrinsics.overflow_add(entriesPtr, total)
 	if overflow || wrap do return 0, .InvalidAddress
-	if !user_mapped_range_accessible_NO_LOCK(caller, tokensOutPtr, n * size_of(u16), true) do return 0, .InvalidAddress
+	if !user_range_accessible_NO_LOCK(caller, tokensOutPtr, n * size_of(u16), true) do return 0, .InvalidAddress
 
 	ringGuards := [][]byte {
 		mem.ptr_to_bytes(&ring.mutable),
@@ -214,8 +217,8 @@ syscall_ring_reap :: proc(
 
 	ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
 	if n > ring.sq.depth do return 0, .InvalidSize
-	if !user_mapped_range_accessible_NO_LOCK(caller, tokensPtr, n * size_of(u16), false) do return 0, .InvalidAddress
-	if !user_mapped_range_accessible_NO_LOCK(caller, outPtr, n * size_of(syscalls.RingReapEntry), true) do return 0, .InvalidAddress
+	if !user_range_accessible_NO_LOCK(caller, tokensPtr, n * size_of(u16), false) do return 0, .InvalidAddress
+	if !user_range_accessible_NO_LOCK(caller, outPtr, n * size_of(syscalls.RingReapEntry), true) do return 0, .InvalidAddress
 
 	ringGuards := [][]byte {
 		mem.ptr_to_bytes(&ring.mutable),
@@ -269,10 +272,8 @@ ring_slot_free_NO_LOCK :: proc(ring: ^Ring, token: u16) {
 
 syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
 	cpu := gs_read_cpustate()
-	grant := &cpu.currentGrant
-	caller := grant.domain
+	caller := cpu.currentGrant.domain
 	assert(caller != nil)
-	assert(grant.saveArea != nil)
 	waitAddr, waitOld: u64
 	{
 		callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
@@ -297,11 +298,7 @@ syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
 	assert(waitAddr % 8 == 0)
 	if intrinsics.atomic_load((^u64)(uintptr(waitAddr))) != waitOld do return .None
 	if ah.rdtsc_asm() >= deadline do return .Timeout
-
-	saveArea := grant.saveArea
-	if saveArea.control.restoring do return .InvalidSaveArea
-	syscall_save_area_store(cpu, saveArea)
-	grant_switch_out(cpu, WaitTarget{addr = waitAddr, oldValue = waitOld, deadline = deadline})
+	return grant_sleep(cpu, {addr = waitAddr, oldValue = waitOld, deadline = deadline})
 }
 
 
@@ -314,6 +311,13 @@ syscall_ring_destroy :: proc(handle: int) -> (err: shared.Error) {
 	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
 
 	ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
+	ringGuards := [][]byte {
+		mem.ptr_to_bytes(&ring.mutable),
+		mem.slice_to_bytes(ring.mutable.slots),
+		mem.slice_to_bytes(ring.mutable.freeTokens),
+	}
+	spinlock.lock(&ring.lock, ringGuards)
+	defer spinlock.unlock(&ring.lock, ringGuards)
 	ring_cq_drain_NO_LOCK(ring)
 
 	if ring.mutable.inFlight > 0 do return .Busy

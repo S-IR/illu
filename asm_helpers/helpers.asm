@@ -462,9 +462,11 @@ cpuid_asm:
 .section .data
 .global apic_stub_table
 apic_stub_table:
-    .quad irq240, irq241, irq242, irq243, irq244, irq245
+    .quad irq240, irq241, irq242, irq243, irq244, irq245, irq_spurious
 
 .section .text
+irq_spurious:
+    iretq
 IRQ_STUB 64
 IRQ_STUB 65
 IRQ_STUB 66
@@ -851,6 +853,7 @@ run_resume:
     xor %eax, %eax
     xor %edx, %edx
     wrmsr
+    wrfsbase %rax
     testb $1, kernel_cpu_needs_verw(%rip)
     jz 1f
     call verw_mitigate_asm
@@ -900,6 +903,8 @@ user_save_area_store:
     shl $32, %rdx
     or %rdx, %rax
     mov %rax, SA_GSBASE(%r8)
+    rdfsbase %rax
+    mov %rax, SA_FSBASE(%r8)
     fxrstor (%r9)
     mov %r8, %rdi
     call save_area_xsave

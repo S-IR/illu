@@ -16,6 +16,7 @@ MMapRegion :: struct #packed {
 }
 ILLU_SYSCALL_BIT :: u64(1) << 63
 MAX_REGIONS_PER_CALL :: 64
+DEBUG_PRINT_MAX :: 256
 SchedulerEnterReason :: enum u64 {
 	Start,
 	Fault,

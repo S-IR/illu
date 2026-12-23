@@ -24,21 +24,11 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 	spinlock.rw_read_lock(&caller.lock, callerGuards)
 	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
 	if dir == .Write && !user_copy_in_NO_LOCK(caller, slot, buf) do return .InvalidAddress
+	if dir == .Read && !user_range_accessible_NO_LOCK(caller, buf, bufLen, true) do return .InvalidAddress
 	{
-		if !found do return .NotOwned
-		end, overflow := intrinsics.overflow_add(dst, bufLen)
-		if overflow || end > res.phys + res.size do return .OutOfBounds
-
-
-		if resource_contracted(res) {
-			rules := res.contract.w if dir == .Write else res.contract.r
-			if len(rules) == 0 do return .Denied
-			ok := contract_run_NO_LOCK(rules, slot, dst - res.phys, caller)
-			if !ok do return .Denied
-		} else {
-			if dir == .Write && .Write not_in res.flags do return .Denied
-		}
-
+		if !user_range_accessible_NO_LOCK(caller, dst, 1, false) do return .NotOwned
+		if !user_range_accessible_NO_LOCK(caller, dst, bufLen, false) do return .OutOfBounds
+		if dir == .Write && !user_range_accessible_NO_LOCK(caller, dst, bufLen, true) do return .Denied
 
 		ptr := rawptr(uintptr(dst))
 		switch dir {
@@ -69,7 +59,10 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 		}
 
 	}
-	if dir == .Read && !user_copy_out_NO_LOCK(caller, buf, slot) do return .InvalidAddress
+	if dir == .Read {
+		copied := user_copy_out_NO_LOCK(caller, buf, slot)
+		assert(copied)
+	}
 	return .None
 }
 

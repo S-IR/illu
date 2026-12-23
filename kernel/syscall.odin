@@ -1,4 +1,5 @@
 package kernel
+import ah "../asm_helpers"
 import "../lib/lmem"
 import "../lib/shared"
 import "../lib/spinlock"
@@ -45,9 +46,7 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 		totalBytes = end
 	}
 
-	allocatedPhys := pmm.alloc_zeroed(&kernelState.pmm, totalBytes)
-	if allocatedPhys == 0 do return 0, .OutOfMemory
-	defer if err != .None do pmm.free_pages(&kernelState.pmm, allocatedPhys, totalBytes)
+	allocatedPhys := mmap_memory_from_caller(domain, totalBytes) or_return
 
 	domainGuards := [][]byte{mem.ptr_to_bytes(domain)}
 	spinlock.rw_write_lock(&domain.lock, domainGuards)
@@ -62,9 +61,12 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 			size     = r.count * lmem.page_bytes(r.pageSize),
 			pageSize = r.pageSize,
 		}
-		if .Present in r.flags && !region_mappable(domain.pml4, region) do return 0, .AddressInUse
+		if .Present not_in r.flags do continue
+		if !region_mappable(domain.pml4, region) do return 0, .AddressInUse
+		if region_tables_needed(domain.pml4, region) > 0 do return 0, .NoTablePage
 	}
 
+	tables: []u64
 	for r, i in regions {
 		regionPhys := allocatedPhys + offsetsBuf[i]
 		flags := r.flags & {.Present, .Write, .NX, .PWT, .PCD}
@@ -76,9 +78,21 @@ syscall_mmap :: proc(regionsPtr: u64, regionsCount: u64) -> (phys: u64, err: sha
 			pageSize = r.pageSize,
 			flags    = flags,
 		}
-		if .Present in flags do region_map(domain.pml4, region)
+		if .Present not_in flags do continue
+		mapErr := region_map(domain.pml4, region, &tables)
+		assert(mapErr == .None)
 	}
 	return allocatedPhys, .None
+}
+
+syscall_touches_foreign_memory :: proc "contextless" (nr: syscalls.Syscall) -> bool {
+	#partial switch nr {
+	case .RingSubmit, .RingReap, .RingWait, .RingDestroy, .ContractMemoryAccess:
+		return true
+	case .ProtDomainCreate, .ProtDomainEdit, .ProtDomainDestroy, .GrantSpawn:
+		return true
+	}
+	return false
 }
 
 @(export)
@@ -86,6 +100,9 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 	context = gKernelCtx
 	cpu := gs_read_cpustate()
 	assert(cpu.currentGrant.domain != nil)
+	switchCr3 := !kernelState.cpuMeltdownVulnerable && syscall_touches_foreign_memory(syscalls.Syscall(nr))
+	if switchCr3 do kernel_switch_cr3()
+	defer if switchCr3 do ah.write_cr3(domain_cr3(cpu, cpu.currentGrant.domain))
 	defer if kernelState.cpuMeltdownVulnerable do cpu_entry(cpu).userCr3 = domain_cr3(cpu, cpu.currentGrant.domain)
 	defer if intrinsics.atomic_load(&cpu.currentGrant.weight) == 0 do grant_exit()
 
@@ -133,9 +150,10 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 		domainGuards := [][]byte{mem.ptr_to_bytes(domain)}
 		spinlock.rw_read_lock(&domain.lock, domainGuards)
 		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
-		if !user_mapped_range_accessible_NO_LOCK(domain, a1, a2, false) do return max(u64), max(u64)
+		labelLen := min(a2, syscalls.DEBUG_PRINT_MAX)
+		if !user_range_accessible_NO_LOCK(domain, a1, labelLen, false) do return max(u64), max(u64)
 
-		label := string(([^]u8)(uintptr(a1))[:a2])
+		label := string(([^]byte)(uintptr(a1))[:labelLen])
 		spinlock.lock(&kernelState.serialPrintLock, nil)
 		defer spinlock.unlock(&kernelState.serialPrintLock, nil)
 		print.serial_write("dbg: ")

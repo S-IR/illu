@@ -7,6 +7,7 @@ import "../lib/syscalls"
 import "../lib/userschedule"
 import "base:intrinsics"
 import "core:mem"
+import "core:slice"
 import "pmm"
 import "print"
 
@@ -28,57 +29,23 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 		"adam_init: cannot find 1 single writable byte by adam",
 	)
 
-	pd, dErr := protdomain_new(writablePtrByAdam)
-	print.kensure(dErr == nil, "adam_init: ProtectionDomain alloc failed")
+	BARS_PER_DEVICE :: len(pci.Device{}.bars)
+	ADAM_OWN_REGIONS :: 3
+	regionsMax := len(adamImg.segments) + len(pciesPhys) * (1 + BARS_PER_DEVICE) + ADAM_OWN_REGIONS
+	regionsStorage := adam_boot_slice(syscalls.MemRegion, regionsMax)
+	regions := slice.into_dynamic(regionsStorage)
 
 	for seg in adamImg.segments {
-		flags := lmem.PageFlags{.Present, .User, .NX}
-		if .X in seg.perms do flags -= {.NX}
-		if .W in seg.perms do flags += {.Write}
-		adam_track_pages(
-			pd,
-			pmm.addr_round_down_to_page(seg.base),
-			pmm.addr_round_up_to_page(seg.end),
-			flags,
-		)
+		start, end := pmm.addr_round_down_to_page(seg.base), pmm.addr_round_up_to_page(seg.end)
+		adam_region_add(&regions, identity_region(start, end, pmm.segment_flags(seg) + {.User}))
 	}
 
 	for device in pciesPhys {
 		configPage := pmm.addr_round_down_to_page(device.configBase)
-		adam_track_pages(
-			pd,
-			configPage,
-			configPage + shared.PAGE_SIZE,
-			MMIO_FLAGS,
-		)
+		adam_region_add(&regions, identity_region(configPage, configPage + shared.PAGE_SIZE, MMIO_FLAGS))
 		pmm.map_kernel_mmio(&kernelState.pmm, configPage, shared.PAGE_SIZE, ._4KB)
 
-	}
-
-	devicesStart := u64(uintptr(raw_data(pciesPhys)))
-	devicesEnd := devicesStart + u64(len(pciesPhys)) * size_of(pci.Device)
-	adam_track_pages(
-		pd,
-		pmm.addr_round_down_to_page(devicesStart),
-		pmm.addr_round_up_to_page(devicesEnd),
-		USER_DATA_FLAGS,
-	)
-
-	stackPhys := pmm.boot_alloc(&kernelState.pmm, ADAM_STACK_SIZE + shared.PAGE_SIZE)
-	print.kensure(stackPhys != 0, "adam_init: stack alloc failed")
-	usableStart := stackPhys + shared.PAGE_SIZE
-	adam_track_pages(pd, stackPhys, usableStart, {})
-	adam_track_pages(
-		pd,
-		usableStart,
-		usableStart + ADAM_STACK_SIZE,
-		USER_DATA_FLAGS,
-	)
-	stackTop := usableStart + ADAM_STACK_SIZE - 8
-	assert(stackTop % 16 == 8)
-
-	for pcieDevice in pciesPhys {
-		for bar in pcieDevice.bars {
+		for bar in device.bars {
 			if !bar.isMemory || bar.size == 0 do continue
 			assert(bar.addr != 0)
 			barStart := pmm.addr_round_down_to_page(bar.addr)
@@ -86,30 +53,51 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 			pageSize := lmem.PageSize._4KB
 			for size in ([]lmem.PageSize{._1GB, ._2MB}) {
 				bytes := lmem.page_bytes(size)
-				if page_size_usable(size) &&
-				   barStart % bytes == 0 &&
-				   (barEnd - barStart) % bytes == 0 {
+				if page_size_usable(size) && barStart % bytes == 0 && (barEnd - barStart) % bytes == 0 {
 					pageSize = size
 					break
 				}
 			}
+			adam_region_add(&regions, identity_region(barStart, barEnd, MMIO_FLAGS, pageSize))
 			pmm.map_kernel_mmio(&kernelState.pmm, barStart, barEnd - barStart, pageSize)
-			for page := barStart; page < barEnd; page += lmem.page_bytes(pageSize) {
-				pmm.boot_map_page(&kernelState.pmm, pd.pml4, page, page, pageSize, MMIO_FLAGS)
-			}
-
 		}
 	}
+
+	devicesStart := u64(uintptr(raw_data(pciesPhys)))
+	devicesEnd := devicesStart + u64(len(pciesPhys)) * size_of(pci.Device)
+	adam_region_add(
+		&regions,
+		identity_region(
+			pmm.addr_round_down_to_page(devicesStart),
+			pmm.addr_round_up_to_page(devicesEnd),
+			USER_DATA_FLAGS,
+		),
+	)
+
+	stackPhys := pmm.boot_alloc(&kernelState.pmm, ADAM_STACK_SIZE + shared.PAGE_SIZE)
+	print.kensure(stackPhys != 0, "adam_init: stack alloc failed")
+	usableStart := stackPhys + shared.PAGE_SIZE
+	stackEnd := usableStart + ADAM_STACK_SIZE
+	adam_region_add(&regions, identity_region(usableStart, stackEnd, USER_DATA_FLAGS))
+	stackTop := stackEnd - 8
+	assert(stackTop % 16 == 8)
 
 	#assert(size_of(userschedule.UserSaveArea) <= shared.PAGE_SIZE)
 	saveAreaPhys := pmm.boot_alloc(&kernelState.pmm, shared.PAGE_SIZE)
 	print.kensure(saveAreaPhys != 0, "adam_init: save area alloc failed")
-	adam_track_pages(
-		pd,
-		saveAreaPhys,
-		saveAreaPhys + shared.PAGE_SIZE,
-		USER_DATA_FLAGS,
-	)
+	adam_region_add(&regions, identity_region(saveAreaPhys, saveAreaPhys + shared.PAGE_SIZE, USER_DATA_FLAGS))
+
+	needed := protdomain_pages_needed(regions[:])
+	pageCount := needed + needed / (pmm.PT_ENTRIES / 2) + CONTIGUOUS_TABLES_MAX
+	pagesPhys := pmm.boot_alloc(&kernelState.pmm, pageCount * shared.PAGE_SIZE)
+	print.kensure(pagesPhys != 0, "adam_init: domain pages alloc failed")
+	pages := adam_boot_slice(u64, int(pageCount))
+	for &page, i in pages do page = pagesPhys + u64(i) * shared.PAGE_SIZE
+	pd, unused := protdomain_new(pages, writablePtrByAdam, regions[:])
+
+	if len(unused) > 0 do pmm.free_pages(&kernelState.pmm, unused[0], u64(len(unused)) * shared.PAGE_SIZE)
+	adam_boot_slice_free(pages)
+	adam_boot_slice_free(regionsStorage)
 
 	area := (^userschedule.UserSaveArea)(uintptr(saveAreaPhys))
 	userschedule.save_area_init(area, adamImg.entry, stackTop)
@@ -118,19 +106,24 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	area.rdx = u64(len(pciesPhys))
 	area.rcx = saveAreaPhys
 
-	userArea := (^userschedule.UserSaveArea)(uintptr(saveAreaPhys))
-	grantErr := grant_spawn(pd, &kernelState.cpus[0], userArea, adamImg.entry, userschedule.SCHED_WEIGHT_TOTAL)
+	grantErr := grant_spawn(pd, &kernelState.cpus[0], area, adamImg.entry, userschedule.SCHED_WEIGHT_TOTAL)
 	print.kensure(grantErr == .None, "adam_init: failed to spawn initial grant")
 
 }
 
-adam_track_pages :: proc(
-	pd: ^ProtectionDomain,
-	start, end: u64,
-	flags: lmem.PageFlags,
-) {
-	assert(start % shared.PAGE_SIZE == 0 && end % shared.PAGE_SIZE == 0 && start <= end)
-	for page := start; page < end; page += shared.PAGE_SIZE {
-		pmm.boot_map_page(&kernelState.pmm, pd.pml4, page, page, ._4KB, flags)
-	}
+adam_region_add :: proc(regions: ^[dynamic]syscalls.MemRegion, r: syscalls.MemRegion) {
+	added := append(regions, r)
+	assert(added == 1)
+}
+
+CONTIGUOUS_TABLES_MAX :: 8
+adam_boot_slice :: proc($T: typeid, count: int) -> []T {
+	assert(count > 0)
+	phys := pmm.boot_alloc(&kernelState.pmm, pmm.addr_round_up_to_page(u64(count * size_of(T))))
+	print.kensure(phys != 0, "adam_boot_slice: alloc failed")
+	return ([^]T)(uintptr(phys))[:count]
+}
+adam_boot_slice_free :: proc(s: []$T) {
+	bytes := pmm.addr_round_up_to_page(u64(len(s) * size_of(T)))
+	pmm.free_pages(&kernelState.pmm, u64(uintptr(raw_data(s))), bytes)
 }

@@ -110,6 +110,7 @@ gdt_tss_fill :: proc "contextless" (g: ^GDT) {
 		.Tss2       = tssBase >> 32,
 	}
 
+	g.tss.iomapBase = size_of(TSS)
 	g.desc.base = u64(uintptr(&g.entries))
 	g.desc.limit = u16(size_of(g.entries) - 1)
 }

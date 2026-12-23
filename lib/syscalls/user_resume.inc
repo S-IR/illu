@@ -19,7 +19,8 @@
 .equ SA_GSBASE,144
 .equ SA_CONTROL,152
 .equ SA_XSAVE_MASK,160
-.equ SA_XSAVE,192
+.equ SA_FSBASE,192
+.equ SA_XSAVE,256
 .equ SA_CONTROL_RESTORING,1
 .equ SA_GPR_QWORDS,15
 
@@ -36,6 +37,8 @@
     xrstor SA_XSAVE(%rsi)
     mov SA_GSBASE(%rsi), %rax
     wrgsbase %rax
+    mov SA_FSBASE(%rsi), %rax
+    wrfsbase %rax
     mov SA_RSP(%rsi), %rsp
     sub $USER_RED_ZONE, %rsp
     pushq SA_RIP(%rsi)

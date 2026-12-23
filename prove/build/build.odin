@@ -5,21 +5,27 @@ import "core:os"
 
 BUILD_DIR :: "prove/build-dir"
 SAMPLE_EXE :: BUILD_DIR + "/sample"
+PROOFS_EXE :: BUILD_DIR + "/sample-proofs"
 PROVE_EXE :: BUILD_DIR + "/prove"
 
 main :: proc() {
 	os.make_directory_all(BUILD_DIR)
-	exec({"odin", "build", "prove/sample", "-o:speed", "-out:" + SAMPLE_EXE})
-	exec({"odin", "build", "prove", "-debug", "-out:" + PROVE_EXE})
-	exec({PROVE_EXE, SAMPLE_EXE})
+	builds := [?]os.Process {
+		start({"odin", "build", "prove/sample", "-o:speed", "-out:" + SAMPLE_EXE}),
+		start({"odin", "build", "prove/sample-proofs", "-o:speed", "-use-separate-modules", "-out:" + PROOFS_EXE}),
+		start({"odin", "build", "prove", "-o:speed", "-out:" + PROVE_EXE}),
+	}
+	for build in builds do if code := wait(build); code != 0 do os.exit(code)
+	os.exit(wait(start({PROVE_EXE, SAMPLE_EXE, PROOFS_EXE})))
 }
 
-exec :: proc(command: []string) {
-	state, stdout, stderr, err := os.process_exec(
-		os.Process_Desc{working_dir = ".", command = command},
-		allocator = context.temp_allocator,
-	)
-	if err != {} do panic(fmt.tprintf("error executing %v: %s", command, os.error_string(err)))
-	fmt.print(string(stdout), string(stderr), sep = "")
-	if state.exit_code != 0 do panic(fmt.tprintf("command failed %v", command))
+start :: proc(command: []string) -> os.Process {
+	process, err := os.process_start({command = command, stdout = os.stdout, stderr = os.stderr})
+	if err != nil do panic(fmt.tprintf("error starting %v: %s", command, os.error_string(err)))
+	return process
+}
+wait :: proc(process: os.Process) -> int {
+	state, err := os.process_wait(process)
+	if err != nil do panic(fmt.tprintf("error waiting: %s", os.error_string(err)))
+	return state.exit_code
 }

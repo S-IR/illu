@@ -49,7 +49,7 @@ foreign _ {
 	mmio_write_u8 :: proc(addr: rawptr, value: u8) ---
 	mmio_write_u16 :: proc(addr: rawptr, value: u16) ---
 	mmio_write_u32 :: proc(addr: rawptr, value: u32) ---
-	apic_stub_table: [6]uintptr
+	apic_stub_table: [7]uintptr
 
 	outb :: proc(port: u16, val: u8) ---
 	inb :: proc(port: u16) -> u8 ---
@@ -60,8 +60,8 @@ foreign _ {
 }
 
 pit_delay_us :: proc(us: u32) {
-	ticks := u16(PIT_FREQ_HZ * us / 1_000_000)
-	if ticks == 0 do ticks = 1
+	ticks := u64(PIT_FREQ_HZ) * u64(us) / 1_000_000
+	assert(ticks > 0 && ticks <= u64(max(u16)))
 	outb(PIT_CH2_GATE, (inb(PIT_CH2_GATE) & ~u8(0x02)) | 0x01)
 	outb(PIT_CMD_PORT, 0xB0)
 	outb(PIT_CH2_PORT, u8(ticks & 0xFF))

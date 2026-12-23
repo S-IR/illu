@@ -12,6 +12,8 @@ _start:
     pushq $0
     mov SA_GSBASE(%rsi), %rax
     wrgsbase %rax
+    mov SA_FSBASE(%rsi), %rax
+    wrfsbase %rax
     mov %rsi, %rcx
     xor %esi, %esi
     jmp adam_entry

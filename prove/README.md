@@ -1,5 +1,18 @@
 # prove
 
+From the repo root, build and prove the samples: `odin run prove/build`. Harnesses are in `sample-proofs/`.
+
+Kernel proofs are in `kernel-proofs/`. After `odin run .` (release) built `diskimg/kernel.elf`, from the repo root:
+
+```
+odin build prove/kernel-proofs -o:speed -use-separate-modules -define:KERNEL_BUILD=true "-extra-linker-flags:build-dir/kernel/asm_helpers.o -no-pie" -out:prove/build-dir/kernel-proofs
+prove/build-dir/prove diskimg/kernel.elf prove/build-dir/kernel-proofs
+```
+
+A Proven harness is reused when another proof calls the same fn: its asserts become facts and the body is not run. If the call does not meet the harness's early returns, the body runs as usual. The output says `relies on prove_x`, or `not reusable:` and why. Only fns that write nothing but their own stack frame are reusable.
+
+`assume.stack_is_private()` in a harness assumes that no pointer points into the unused stack. It is an assumption, nothing checks it.
+
 ## Zydis (decoder)
 
 `zydis/` is a git submodule pinned at v4.1.1. `zydis-odin/` holds the generated Odin bindings (committed). `zydis-build/` and `odin-c-bindgen/` are gitignored.
