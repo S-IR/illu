@@ -35,13 +35,13 @@ IoArgs :: struct #packed {
 	startBlock:       u64,
 	blockCountMinus1: u16,
 	control:          IoControl,
-	_:                [12]u8,
+	_:                [12]byte,
 }
 #assert(size_of(IoArgs) == 24)
 #assert(offset_of(IoArgs, control) == 10)
 IdentifyArgs :: struct #packed {
 	what: u8,
-	_:    [23]u8,
+	_:    [23]byte,
 }
 QueueFlag :: enum u16 {
 	Contiguous,
@@ -53,24 +53,24 @@ CreateCqArgs :: struct #packed {
 	sizeMinus1:      u16,
 	flags:           QueueFlags,
 	interruptVector: u16,
-	_:               [16]u8,
+	_:               [16]byte,
 }
 CreateSqArgs :: struct #packed {
 	queueId:           u16,
 	sizeMinus1:        u16,
 	flags:             QueueFlags,
 	completionQueueId: u16,
-	_:                 [16]u8,
+	_:                 [16]byte,
 }
 DeleteQueueArgs :: struct #packed {
 	queueId: u16,
-	_:       [22]u8,
+	_:       [22]byte,
 }
 SetFeaturesArgs :: struct #packed {
 	feature: u8,
-	_:       [3]u8,
+	_:       [3]byte,
 	value:   u32,
-	_:       [16]u8,
+	_:       [16]byte,
 }
 CompletionStatus :: bit_field u32 {
 	commandId: u16 | 16,

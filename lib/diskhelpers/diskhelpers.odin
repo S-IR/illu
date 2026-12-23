@@ -14,8 +14,7 @@ NvmeRing :: struct {
 	info:    nvme.QueueInfo,
 }
 NvmeRings :: struct {
-	authority: []byte,
-	v:         []NvmeRing,
+	v: []NvmeRing,
 }
 
 DiskDriver :: union {

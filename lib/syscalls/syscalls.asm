@@ -10,37 +10,36 @@
     ret
 .endm
 
-SYSCALL_STUB  syscall_mmap,  0
-SYSCALL_STUB  syscall_prot_domain_create, 1
+SYSCALL_STUB  syscall_prot_domain_create, 0
 
 .global syscall_prot_domain_edit
 syscall_prot_domain_edit:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 2), %rax
+    movabs $(ILLU_SYSCALL_BIT + 1), %rax
     syscall
     ret
 
-SYSCALL_STUB  syscall_prot_domain_destroy, 3
+SYSCALL_STUB  syscall_prot_domain_destroy, 2
 
 
 .global syscall_grant_spawn
 syscall_grant_spawn:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 4), %rax
+    movabs $(ILLU_SYSCALL_BIT + 3), %rax
     syscall
     ret
 
-SYSCALL_STUB  syscall_grant_edit, 5
+SYSCALL_STUB  syscall_grant_edit, 4
 
-SYSCALL_STUB  syscall_wait_on, 6
+SYSCALL_STUB  syscall_wait_on, 5
 
 .global syscall_contract_create
 syscall_contract_create:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 7), %rax
+    movabs $(ILLU_SYSCALL_BIT + 6), %rax
     syscall
     ret
 
@@ -48,17 +47,17 @@ syscall_contract_create:
 syscall_contract_memory_access:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 8), %rax
+    movabs $(ILLU_SYSCALL_BIT + 7), %rax
     syscall
     ret
 
-SYSCALL_STUB  syscall_ring_create, 9
+SYSCALL_STUB  syscall_ring_create, 8
 
 .global syscall_ring_submit
 syscall_ring_submit:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 10), %rax
+    movabs $(ILLU_SYSCALL_BIT + 9), %rax
     syscall
     ret
 
@@ -66,13 +65,13 @@ syscall_ring_submit:
 syscall_ring_reap:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 11), %rax
+    movabs $(ILLU_SYSCALL_BIT + 10), %rax
     syscall
     ret
 
-SYSCALL_STUB  syscall_ring_destroy, 12
+SYSCALL_STUB  syscall_ring_destroy, 11
 
-SYSCALL_STUB  syscall_ring_wait, 13
+SYSCALL_STUB  syscall_ring_wait, 12
 
 .global cpu_current_index
 cpu_current_index:

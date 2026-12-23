@@ -6,7 +6,6 @@ import "print"
 CPUIDECX1Flag :: enum u32 {
 	X2APIC       = 21,
 	TSC_DEADLINE = 24,
-	// ... many more
 }
 CPUID_ECX1 :: bit_set[CPUIDECX1Flag;u32]
 
@@ -26,11 +25,6 @@ ARCH_CAPABILITIES_CPUID_BIT :: u32(29)
 RDCL_NO_BIT :: u64(0)
 
 
-// Meltdown/RDCL is a silicon bug, mostly Intel, roughly 1995-2018 designs.
-// AMD was never affected by the classic variant. Newer CPUs report their own
-// immunity via IA32_ARCH_CAPABILITIES; anything that doesn't report that at
-// all predates the mechanism and is treated as vulnerable -- fail closed,
-// never assume safety we can't prove.
 TEST_NO_MELTDOWN :: #config(TEST_NO_MELTDOWN, false)
 #assert(!TEST_NO_MELTDOWN || ODIN_DEBUG)
 

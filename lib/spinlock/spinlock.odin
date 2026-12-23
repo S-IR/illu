@@ -12,14 +12,14 @@ PointKind :: enum {
 }
 
 when ODIN_TEST {
-	schedHook: proc "contextless" (kind: PointKind, addr: ^u32, value: u32, guards: [][]u8) = nil
+	schedHook: proc "contextless" (kind: PointKind, addr: ^u32, value: u32, guards: [][]byte) = nil
 }
 
 point :: #force_inline proc "contextless" (
 	kind: PointKind,
 	addr: ^u32,
 	value: u32 = 0,
-	guards: [][]u8 = nil,
+	guards: [][]byte = nil,
 ) {
 	when ODIN_TEST {
 		if schedHook != nil do schedHook(kind, addr, value, guards)
@@ -30,7 +30,7 @@ Spinlock :: struct {
 	locked: u32,
 }
 
-lock :: #force_inline proc "contextless" (l: ^Spinlock, guards: [][]u8) {
+lock :: #force_inline proc "contextless" (l: ^Spinlock, guards: [][]byte) {
 	for {
 		point(.Atomic, &l.locked)
 		old := intrinsics.atomic_exchange_explicit(&l.locked, 1, .Acquire)
@@ -48,7 +48,7 @@ lock :: #force_inline proc "contextless" (l: ^Spinlock, guards: [][]u8) {
 	point(.AcquireWrite, &l.locked, guards = guards)
 }
 
-unlock :: #force_inline proc "contextless" (l: ^Spinlock, guards: [][]u8) {
+unlock :: #force_inline proc "contextless" (l: ^Spinlock, guards: [][]byte) {
 	point(.ReleaseWrite, &l.locked, guards = guards)
 	v := intrinsics.atomic_load_explicit(&l.locked, .Relaxed)
 	point(.Result, &l.locked, v)
@@ -90,14 +90,14 @@ rw_read_lock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]byte) 
 	point(.AcquireRead, &l.state, guards = guards)
 }
 
-rw_read_unlock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]u8) {
+rw_read_unlock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]byte) {
 	point(.ReleaseRead, &l.state, guards = guards)
 	previous := intrinsics.atomic_sub_explicit(&l.state, 1, .Release)
 	point(.Result, &l.state, previous)
 	assert_contextless(previous & RW_READERS_MASK != 0)
 }
 
-rw_write_lock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]u8) {
+rw_write_lock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]byte) {
 	point(.Atomic, &l.state)
 	for {
 		s := intrinsics.atomic_load_explicit(&l.state, .Relaxed)
@@ -130,7 +130,7 @@ rw_write_lock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]u8) {
 	point(.AcquireWrite, &l.state, guards = guards)
 }
 
-rw_write_unlock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]u8) {
+rw_write_unlock :: #force_inline proc "contextless" (l: ^RWLock, guards: [][]byte) {
 	point(.ReleaseWrite, &l.state, guards = guards)
 	v := intrinsics.atomic_load_explicit(&l.state, .Relaxed)
 	point(.Result, &l.state, v)

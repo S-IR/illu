@@ -12,7 +12,7 @@ parse_header :: proc(data: []byte) -> (h: Header, err: shared.Error) {
 
 	crc32Offset :: offset_of(Header, headerCrc32)
 	hashRes := hash.crc32(data[:crc32Offset])
-	fourZeroBytes := [4]u8{}
+	fourZeroBytes := [4]byte{}
 	hashRes = hash.crc32(fourZeroBytes[:], hashRes)
 	hashRes = hash.crc32(data[crc32Offset + size_of(u32):h.headerSize], hashRes)
 	if hashRes != h.headerCrc32 do return {}, .Corrupt

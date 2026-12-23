@@ -28,7 +28,13 @@ user_copy_out_NO_LOCK :: proc "contextless" (
 	return true
 }
 
-user_leaf_at_NO_LOCK :: proc "contextless" (domain: ^ProtectionDomain, addr: u64) -> (leaf: pmm.Leaf, ok: bool) {
+user_leaf_at_NO_LOCK :: proc "contextless" (
+	domain: ^ProtectionDomain,
+	addr: u64,
+) -> (
+	leaf: pmm.Leaf,
+	ok: bool,
+) {
 	if addr >= USER_ADDR_END do return {}, false
 	leaf = pmm.leaf_find(domain.pml4, addr) or_return
 	return leaf, .User in leaf.flags && leaf.phys == addr & ~(leaf.bytes - 1)
@@ -47,7 +53,10 @@ user_range_accessible_NO_LOCK :: proc "contextless" (
 	}
 	return true
 }
-region_grantable_NO_LOCK :: proc "contextless" (owner: ^ProtectionDomain, r: syscalls.MemRegion) -> bool {
+region_grantable_NO_LOCK :: proc "contextless" (
+	owner: ^ProtectionDomain,
+	r: syscalls.MemRegion,
+) -> bool {
 	assert_contextless(mem_region_valid(r))
 	for at := r.phys; at < r.phys + r.size; {
 		leaf := user_leaf_at_NO_LOCK(owner, at) or_return
@@ -116,6 +125,60 @@ region_mapped :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool {
 	return true
 }
 
+regions_claim :: proc(regions: []syscalls.MemRegion) -> bool {
+	for r, i in regions {
+		if pmm.refs_claim(&kernelState.pmm, r.phys, r.size) do continue
+		regions_release(regions[:i])
+		return false
+	}
+	return true
+}
+
+regions_release :: proc(regions: []syscalls.MemRegion) {
+	for r in regions do pmm.refs_remove(&kernelState.pmm, r.phys, r.size)
+}
+
+tables_usable :: proc "contextless" (pml4: u64, regions: []syscalls.MemRegion, tables: []u64) -> bool {
+	for table in tables {
+		if table % shared.PAGE_SIZE != 0 || table >= USER_ADDR_END do return false
+		if !pmm.slot_available(pml4, table, ._4KB) do return false
+		for r in regions do if ranges_overlap(r.logical, r.size, table, shared.PAGE_SIZE) do return false
+	}
+	return true
+}
+
+tables_enough :: proc "contextless" (pml4, neededByRegions: u64, tables: []u64) -> bool {
+	needed := neededByRegions
+	previous := pmm.NO_PREVIOUS_PAGE
+	for i := u64(0); i < needed; i += 1 {
+		if i >= u64(len(tables)) do return false
+		needed += pmm.page_tables_needed(pml4, tables[i], previous, ._4KB)
+		previous = tables[i]
+	}
+	return true
+}
+
+tables_claim :: proc(tables: []u64) -> bool {
+	for table, i in tables {
+		if pmm.refs_claim(&kernelState.pmm, table, shared.PAGE_SIZE) do continue
+		tables_release(tables[:i])
+		return false
+	}
+	return true
+}
+
+tables_release :: proc(tables: []u64) {
+	for table in tables do pmm.refs_remove(&kernelState.pmm, table, shared.PAGE_SIZE)
+}
+
+tables_map_own :: proc(pml4: u64, tables: []u64, unused: ^[]u64) {
+	for i := 0; i < len(tables) - len(unused^); i += 1 {
+		own := identity_region(tables[i], tables[i] + shared.PAGE_SIZE, KERNEL_DATA_FLAGS)
+		err := region_map(pml4, own, unused)
+		assert(err == .None)
+	}
+}
+
 region_unmap :: proc(pml4: u64, r: syscalls.MemRegion) {
 	pageBytes := lmem.page_bytes(r.pageSize)
 	for offset := u64(0); offset < r.size; offset += pageBytes {
@@ -137,6 +200,7 @@ region_map :: proc(pml4: u64, r: syscalls.MemRegion, tables: ^[]u64) -> shared.E
 			tables,
 		)
 		if err != .None do return err
+		pmm.refs_add(&kernelState.pmm, r.phys + offset, pageBytes)
 	}
 	return .None
 }

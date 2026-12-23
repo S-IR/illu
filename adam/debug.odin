@@ -10,7 +10,7 @@ adam_assertion_failure_handler :: proc(
 	loc: runtime.Source_Code_Location,
 ) -> ! {
 	sep := ": " if len(message) > 0 else ""
-	lineBuf: [512]u8
+	lineBuf: [512]byte
 	syscalls.syscall_debug_print_userspace(
 		fmt.bprintf(
 			lineBuf[:],
@@ -39,9 +39,9 @@ adam_log_dump :: proc "contextless" (ring: ^log.Ring, from: u64) -> u64 {
 		seq2 := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
 		if seq != seq2 do continue
 		context = runtime.default_context()
-		file := string(([^]u8)(uintptr(record.file))[:record.fileLen])
+		file := string(([^]byte)(uintptr(record.file))[:record.fileLen])
 		file = file[strings.last_index_byte(file, '/') + 1:]
-		lineBuf: [256]u8
+		lineBuf: [256]byte
 		text := fmt.bprintf(
 			lineBuf[:],
 			"%s:%d %v %v %v",

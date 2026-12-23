@@ -21,7 +21,6 @@ lapic_init :: proc() {
 	idt_set_entry(VECTOR_APIC_IPI, u64(ah.apic_stub_table[5]))
 	idt_set_entry(VECTOR_APIC_SPURIOUS, u64(ah.apic_stub_table[6]))
 
-	// ─── TSC calibration using your existing pit_delay_us ───
 	calibrationMs := u64(10)
 	tscStart := ah.rdtsc_asm()
 	ah.pit_delay_us(u32(calibrationMs * 1000))

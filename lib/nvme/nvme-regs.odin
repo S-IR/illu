@@ -67,7 +67,7 @@ AQA :: bit_field u32 {
 }
 
 Controller :: struct {
-	base: [^]u8,
+	base: [^]byte,
 }
 
 read32 :: proc(c: Controller, offset: u32) -> u32 {

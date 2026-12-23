@@ -23,15 +23,15 @@ _tls_index: u32 = 0
 
 @(export, link_name = "memset")
 mset :: proc "c" (ptr: rawptr, val: i32, #any_int len: uint) -> rawptr {
-	d := ([^]u8)(ptr)
+	d := ([^]byte)(ptr)
 	for i in 0 ..< len do d[i] = u8(val)
 	return ptr
 }
 
 @(export, link_name = "memmove")
 mmove :: proc "c" (dst, src: rawptr, #any_int len: uint) -> rawptr {
-	d := ([^]u8)(dst)
-	s := ([^]u8)(src)
+	d := ([^]byte)(dst)
+	s := ([^]byte)(src)
 	if uintptr(dst) < uintptr(src) {
 		for i in 0 ..< len do d[i] = s[i]
 	} else {
@@ -42,8 +42,8 @@ mmove :: proc "c" (dst, src: rawptr, #any_int len: uint) -> rawptr {
 
 @(export, link_name = "memcpy")
 mcpy :: proc "c" (dst, src: rawptr, #any_int len: uint) -> rawptr {
-	d := ([^]u8)(dst)
-	s := ([^]u8)(src)
+	d := ([^]byte)(dst)
+	s := ([^]byte)(src)
 	for i in 0 ..< len do d[i] = s[i]
 	return dst
 }

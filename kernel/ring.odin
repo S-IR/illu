@@ -22,10 +22,8 @@ RingSlot :: struct {
 
 Ring :: struct {
 	lock:          spinlock.Spinlock,
-	authorityPtr:  ^byte,
 	sq:            syscalls.RingSq,
 	cq:            syscalls.RingCq,
-	authoritySize: u64,
 	rules:         []syscalls.ContractRule,
 	mutable:       struct {
 		sqTail:     u64,
@@ -59,7 +57,6 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	if !field_fits(rd.cq.phaseOffset, 1, rd.cq.entrySize) do return 0, .InvalidRing
 	if rd.cq.phaseBit >= 8 do return 0, .InvalidRing
 	if rd.sq.doorbell % 4 != 0 || rd.cq.doorbell % 4 != 0 do return 0, .InvalidRing
-	if rd.authoritySize == 0 || rd.authoritySize > rd.sq.depth - 1 do return 0, .InvalidRing
 	if rd.cq.phys % 8 != 0 || rd.cq.entrySize % 8 != 0 do return 0, .InvalidRing
 
 	sqBytes, sqOverflow := intrinsics.overflow_mul(rd.sq.depth, rd.sq.entrySize)
@@ -67,9 +64,6 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	if sqOverflow || cqOverflow do return 0, .InvalidRing
 
 	{
-		if !user_range_accessible_NO_LOCK(caller, rd.authorityPtr, rd.authoritySize, true) do return 0, .NoPermission
-
-
 		Range :: struct {
 			phys, size: u64,
 		}
@@ -94,10 +88,8 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	for &token, i in memory.freeTokens do token = u16(i)
 
 	ring := memory.ring
-	ring.authorityPtr = (^byte)(uintptr(rd.authorityPtr))
 	ring.sq = rd.sq
 	ring.cq = rd.cq
-	ring.authoritySize = rd.authoritySize
 	ring.rules = memory.rules
 	ring.mutable.slots = memory.slots
 	ring.mutable.freeTokens = memory.freeTokens
@@ -342,7 +334,7 @@ ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (waitAddr, waitOld: u64) {
 		}
 		intrinsics.atomic_thread_fence(.Acquire)
 
-		cqe := ([^]u8)(uintptr(ring.cq.phys + ring.mutable.cqHead * ring.cq.entrySize))[:ring.cq.entrySize]
+		cqe := ([^]byte)(uintptr(ring.cq.phys + ring.mutable.cqHead * ring.cq.entrySize))[:ring.cq.entrySize]
 
 		token, ok := endian.get_u16(cqe[ring.cq.tokenOffset:], .Little); assert(ok)
 		status: u16

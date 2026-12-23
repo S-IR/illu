@@ -84,7 +84,7 @@ contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool
 			if rule.a != 0 || rule.b != 0 || rule.imm != 0 do return false
 		case .HasPermR, .HasPermW:
 			if rule.a >= 8 || rule.b >= 8 || rule.imm != 0 do return false
-		case .Copy, .ListR, .ListW, .Pin:
+		case .Pin:
 			return false
 		case:
 			return false
@@ -95,7 +95,7 @@ contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool
 
 contract_run_NO_LOCK :: proc(
 	rules: []syscalls.ContractRule,
-	slot: []u8,
+	slot: []byte,
 	dstOffset: u64,
 	domain: ^ProtectionDomain,
 ) -> (
@@ -162,7 +162,7 @@ contract_run_NO_LOCK :: proc(
 			if !user_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], rule.op == .HasPermW) do return false
 		case .Accept:
 			return true
-		case .Copy, .ListR, .ListW, .Pin:
+		case .Pin:
 			unreachable()
 		case:
 			unreachable()

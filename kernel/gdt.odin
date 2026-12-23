@@ -46,7 +46,7 @@ TSS :: struct #packed {
 	rsp:       [3]u64,
 	_:         u64,
 	ist:       [7]u64,
-	_:         [10]u8,
+	_:         [10]byte,
 	iomapBase: u16,
 }
 

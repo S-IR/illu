@@ -1,5 +1,6 @@
 // THROWAWAY: ring test, kept for reference until the user decides.
 package adam
+import "../lib/alloc"
 import "../lib/shared"
 import "../lib/syscalls"
 import "base:intrinsics"
@@ -33,10 +34,9 @@ ring_test_complete :: proc(cqe: ^RingTestCqe, token, status, phase: u16) {
 }
 
 ring_test :: proc() {
-	regions := [1]syscalls.MMapRegion{{pageSize = ._4KB, count = 1, flags = {.Present, .Write}}}
-	addr, mmapErr := syscalls.syscall_mmap_userspace(regions[:])
-	assert(mmapErr == .None)
-	page := (^RingTestPage)(addr)
+	addr, claimErr := alloc.pages_claim(1, {.Present, .Write}, u64(uintptr(&adamHeap)))
+	assert(claimErr == .None)
+	page := (^RingTestPage)(uintptr(addr))
 
 	rules := [?]syscalls.ContractRule {
 		{op = .Load64, a = 2, imm = 8},
@@ -116,15 +116,13 @@ ring_test :: proc() {
 	finished, err = syscalls.syscall_ring_reap_userspace(handle, tokens[:1], out[:])
 	assert(err == .InvalidHandle)
 
-	assert(syscalls.mem_free_userspace(u64(uintptr(addr))) == .None)
+	assert(alloc.pages_release(addr, 1) == .None)
 	syscalls.syscall_debug_print_userspace("ring test ok")
 }
 
 memory_access_test :: proc() {
-	regions := [1]syscalls.MMapRegion{{pageSize = ._4KB, count = 1, flags = {.Present, .Write}}}
-	addr, mmapErr := syscalls.syscall_mmap_userspace(regions[:])
-	assert(mmapErr == .None)
-	page := u64(uintptr(addr))
+	page, claimErr := alloc.pages_claim(1, {.Present, .Write}, u64(uintptr(&adamHeap)))
+	assert(claimErr == .None)
 
 	written := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
 	assert(syscalls.syscall_contract_memory_access_userspace(page, written[:], .Write) == .None)
@@ -146,6 +144,6 @@ memory_access_test :: proc() {
 	)
 	assert(notOwnedErr == .NotOwned)
 
-	assert(syscalls.mem_free_userspace(page) == .None)
+	assert(alloc.pages_release(page, 1) == .None)
 	syscalls.syscall_debug_print_userspace("memory access test ok")
 }

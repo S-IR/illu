@@ -1,11 +1,13 @@
 // THROWAWAY: ring test, kept for reference until the user decides.
 package adam
+import "../lib/alloc"
 import "../lib/diskhelpers"
 import "../lib/pe"
 import "../lib/shared"
 import "../lib/syscalls"
 import "../lib/userschedule"
 import "base:intrinsics"
+import "gs"
 
 FIRSTPE_BYTES := #load("../firstpe/firstpe.exe", []byte)
 NTDLL_IMMITATOR_BYTES := #load("../diskimg/ntdll_immitator.dll", []byte)
@@ -62,16 +64,12 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	assert(ring.handle != other.handle)
 	authority := u64(uintptr(&rings.authority[u64(cpu) * u64(ring.info.depth - 1)]))
 
-	bufRegions := [2]syscalls.MMapRegion {
-		{pageSize = ._4KB, count = 1, flags = {.Present, .Write}},
-		{pageSize = ._4KB, count = 1, flags = {.Present, .Write}},
-	}
-	bufs, mmapErr := syscalls.syscall_mmap_userspace(bufRegions[:])
-	assert(mmapErr == .None)
-	ownBuf := u64(uintptr(bufs))
-	foreignBuf := ownBuf + syscalls.descriptor_offset(bufRegions[:], 1)
+	ownBuf, ownErr := alloc.pages_claim(1, {.Present, .Write}, u64(uintptr(&adamHeap)))
+	assert(ownErr == .None)
+	foreignBuf, foreignErr := alloc.pages_claim(1, {.Present, .Write}, ownBuf)
+	assert(foreignErr == .None)
 
-	_, ntdllOk := pe.register("ntdll.dll", NTDLL_IMMITATOR_BYTES)
+	_, ntdllOk := pe.register(&gs.peRegistry, "ntdll.dll", NTDLL_IMMITATOR_BYTES)
 	assert(ntdllOk)
 	firstpe, loadOk := pe.load(FIRSTPE_BYTES)
 	assert(loadOk)
@@ -92,7 +90,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 		cq          = u64(uintptr(ring.info.cq)),
 	}
 
-	child, runErr := pe.pe_run(&firstpe, firstpe.image.entryRva, cpu, FIRSTPE_WEIGHT)
+	child, runErr := pe.pe_run(&gs.peRegistry, &firstpe, firstpe.image.entryRva, cpu, FIRSTPE_WEIGHT)
 	syscalls.syscall_debug_print_userspace("ring nvme pe_run err", u64(runErr))
 	assert(runErr == .None)
 
@@ -110,7 +108,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 			flags = {.Present, .Write, .NX},
 		},
 	}
-	editErr := syscalls.syscall_prot_domain_edit_userspace(child, bufGrant[:], .Add)
+	editErr := alloc.domain_edit(child, bufGrant[:], .Add, ownBuf)
 	assert(editErr == .None)
 	intrinsics.atomic_store(&p.ready, 1)
 
@@ -149,7 +147,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	for syscalls.syscall_grant_edit_userspace(child, cpu, FIRSTPE_WEIGHT) == .None do intrinsics.cpu_relax()
 	assert(syscalls.syscall_prot_domain_destroy_userspace(child) == .None)
 
-	assert(syscalls.mem_free_userspace(ownBuf) == .None)
-	assert(syscalls.mem_free_userspace(foreignBuf) == .None)
+	assert(alloc.pages_release(ownBuf, 1) == .None)
+	assert(alloc.pages_release(foreignBuf, 1) == .None)
 	syscalls.syscall_debug_print_userspace("ring nvme test ok")
 }

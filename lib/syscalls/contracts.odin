@@ -21,9 +21,6 @@ ContractOp :: enum u8 {
 	Accept,
 	HasPermR,
 	HasPermW,
-	Copy,
-	ListR,
-	ListW,
 	Pin,
 }
 
@@ -34,36 +31,15 @@ ContractRule :: struct {
 }
 #assert(size_of(ContractRule) == 16)
 
-ContractDesc :: struct {
-	rPtr, rCount, wPtr, wCount: u64,
-}
 ContractAccessDir :: enum u64 {
 	Read,
 	Write,
 }
 
 when !KERNEL_BUILD {
-	syscall_contract_create_userspace :: proc "contextless" (
-		handle: int,
-		phys, size: u64,
-		rRules, wRules: []ContractRule,
-	) -> (
-		err: shared.Error,
-	) {
-		desc := ContractDesc {
-			rPtr   = u64(uintptr(raw_data(rRules))),
-			rCount = u64(len(rRules)),
-			wPtr   = u64(uintptr(raw_data(wRules))),
-			wCount = u64(len(wRules)),
-		}
-		return shared.Error(
-			syscall_contract_create(transmute(u64)handle, phys, size, u64(uintptr(&desc))),
-		)
-	}
-
 	syscall_contract_memory_access_userspace :: proc "contextless" (
 		dst: u64,
-		buf: []u8,
+		buf: []byte,
 		dir: ContractAccessDir,
 	) -> (
 		err: shared.Error,

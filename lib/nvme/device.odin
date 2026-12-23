@@ -14,8 +14,8 @@ Device :: struct {
 	queueCount:  u32,
 	usedQids:    bit_array.Bit_Array,
 	maxTransfer: u64,
-	serial:      [20]u8,
-	model:       [40]u8,
+	serial:      [20]byte,
+	model:       [40]byte,
 }
 
 
@@ -50,11 +50,11 @@ LBAFormat :: bit_field u32 {
 IdentifyController :: struct #packed {
 	vid:    u16,
 	ssvid:  u16,
-	sn:     [20]u8,
-	mn:     [40]u8,
-	_:      [13]u8,
+	sn:     [20]byte,
+	mn:     [40]byte,
+	_:      [13]byte,
 	mdts:   u8,
-	_:      [434]u8,
+	_:      [434]byte,
 	sqes:   u8,
 	cqes:   u8,
 	maxcmd: u16,
@@ -74,7 +74,7 @@ IdentifyNamespace :: struct #packed {
 	nsfeat: u8,
 	nlbaf:  u8,
 	flbas:  u8,
-	_:      [101]u8,
+	_:      [101]byte,
 	lbaf:   [16]LBAFormat,
 }
 #assert(offset_of(IdentifyNamespace, nlbaf) == 25)

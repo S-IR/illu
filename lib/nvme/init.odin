@@ -1,9 +1,10 @@
 package nvme
 
+import "../alloc"
 import "../clock"
+import "../lmem"
 import "../pci"
 import "../shared"
-import "../syscalls"
 import "core:container/bit_array"
 
 #assert(ADMIN_QUEUE_DEPTH * size_of(Command) <= shared.PAGE_SIZE)
@@ -19,7 +20,7 @@ init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: s
 		command | pci.COMMAND_MEMORY | pci.COMMAND_BUS_MASTER,
 	)
 
-	regs := Controller{([^]u8)(uintptr(bar.addr))}
+	regs := Controller{([^]byte)(uintptr(bar.addr))}
 	cap := read_cap(regs)
 	if cap.to == 0 do return {}, 0, .NvmeCapTimeoutZero
 	controller_disable(regs, cap) or_return
@@ -166,18 +167,16 @@ queue_pair_create :: proc(device: ^Device, msixRow: u16) -> (info: QueueInfo, er
 
 	sqPages, cqPages := queue_pair_pages(device)
 
-	regions := [2]syscalls.MMapRegion {
-		{pageSize = ._4KB, count = sqPages, flags = {.Present, .Write, .NX}},
-		{pageSize = ._4KB, count = cqPages, flags = {.Present, .Write, .NX}},
-	}
-	base, mmapErr := syscalls.syscall_mmap_userspace(regions[:])
-	if mmapErr != .None do return {}, mmapErr
-	sq := u64(uintptr(base))
-	cq := sq + syscalls.descriptor_offset(regions[:], 1)
+	QUEUE_FLAGS :: lmem.PageFlags{.Present, .Write, .NX}
+	sq := alloc.pages_claim(sqPages, QUEUE_FLAGS, u64(uintptr(raw_data(device.adminPages)))) or_return
 	defer if err != .None {
-		sqFreeErr := syscalls.mem_free_userspace(sq)
-		cqFreeErr := syscalls.mem_free_userspace(cq)
-		assert(sqFreeErr == .None && cqFreeErr == .None)
+		sqReleaseErr := alloc.pages_release(sq, sqPages)
+		assert(sqReleaseErr == .None)
+	}
+	cq := alloc.pages_claim(cqPages, QUEUE_FLAGS, sq) or_return
+	defer if err != .None {
+		cqReleaseErr := alloc.pages_release(cq, cqPages)
+		assert(cqReleaseErr == .None)
 	}
 	sizeMinus1 := u16(device.queueDepth - 1)
 
@@ -260,8 +259,9 @@ queue_pair_destroy :: proc(device: ^Device, info: QueueInfo) -> shared.Error {
 	unmarked := bit_array.set(&device.usedQids, info.qid, false)
 	assert(unmarked)
 
-	syscalls.mem_free_userspace(u64(uintptr(info.sq))) or_return
-	syscalls.mem_free_userspace(u64(uintptr(info.cq))) or_return
+	sqPages, cqPages := queue_pair_pages(device)
+	alloc.pages_release(u64(uintptr(info.sq)), sqPages) or_return
+	alloc.pages_release(u64(uintptr(info.cq)), cqPages) or_return
 	return .None
 }
 

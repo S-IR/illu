@@ -4,9 +4,6 @@ import "../lib/spinlock"
 import "../lib/userschedule"
 import "base:intrinsics"
 import "print"
-// SDM Vol 3A §6.14.1 Figure 6-8: 16-byte 64-bit IDT gate descriptor layout.
-// selector must be KERNEL_CS (0x08). ist=0 → use TSS.RSP0; ist=1..7 → use TSS.IST[ist-1].
-// handler address split across offsetLow[15:0] / offsetMid[31:16] / offsetHigh[63:32].
 IdtEntry :: struct #packed {
 	offsetLow:  u16,
 	selector:   u16,
@@ -54,8 +51,8 @@ idt_init :: proc() {
 }
 
 IdtAccess :: bit_field u8 {
-	gateType: u8   | 4, // 0xE = interrupt gate
-	ring3:    bool | 1, // 0 = system
+	gateType: u8   | 4,
+	ring3:    bool | 1,
 	dpl:      u8   | 2,
 	present:  bool | 1,
 }
@@ -114,12 +111,8 @@ exceptionNames := [32]string {
 	"#SX security",
 	"#reserved",
 }
-// Layout mirrors exactly what the stack looks like when exception_handler is called.
-// CPU auto-pushes (high→low on stack): SS, RSP, RFLAGS, CS, RIP — SDM Vol 3A §6.12.1.
-// For error-code exceptions, CPU also pushes error_code before RIP.
-// Our stubs push vector_number then jump to interrupt_dispatch which pushes all GPRs.
 InterruptFrame :: struct #packed {
-	fx:                 [512]u8,
+	fx:                 [512]byte,
 	rax, rbx, rcx, rdx: u64,
 	rsi, rdi, rbp:      u64,
 	r8, r9, r10, r11:   u64,

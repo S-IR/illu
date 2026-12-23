@@ -14,7 +14,7 @@ pml4_destroy :: proc(p: ^PMM, pml4Phys: u64) {
 		assert(.PS not_in transmute(lmem.PageFlags)entry, "pml4_destroy: invalid PML4 large page")
 		destroy_table(p, entry, 3)
 	}
-	free_pages(p, pml4Phys, shared.PAGE_SIZE)
+	refs_remove(p, pml4Phys, shared.PAGE_SIZE)
 }
 
 @(private)
@@ -22,12 +22,16 @@ destroy_table :: proc(p: ^PMM, entry: u64, level: int) {
 	assert(level >= 1 && level <= 3)
 	tablePhys := entry & ENTRY_ADDR_MASK
 	assert(tablePhys != 0)
-	if level > 1 {
-		table := ([^]u64)(uintptr(tablePhys))
-		for child in table[:PT_ENTRIES] {
-			flags := transmute(lmem.PageFlags)child
-			if .Present in flags && .PS not_in flags do destroy_table(p, child, level - 1)
+	leafBytes := u64(shared.PAGE_SIZE) << (9 * u64(level - 1))
+	table := ([^]u64)(uintptr(tablePhys))
+	for child in table[:PT_ENTRIES] {
+		flags := transmute(lmem.PageFlags)child
+		if .Present not_in flags do continue
+		if level == 1 || .PS in flags {
+			refs_remove(p, child & ENTRY_ADDR_MASK & ~(leafBytes - 1), leafBytes)
+		} else {
+			destroy_table(p, child, level - 1)
 		}
 	}
-	free_pages(p, tablePhys, shared.PAGE_SIZE)
+	refs_remove(p, tablePhys, shared.PAGE_SIZE)
 }

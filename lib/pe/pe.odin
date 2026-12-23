@@ -26,7 +26,7 @@ SectionCharacteristic :: enum u32 {
 }
 
 PeSection :: struct {
-	name:            [8]u8,
+	name:            [8]byte,
 	virtualSize:     u32,
 	virtualAddress:  u32,
 	rawSize:         u32,
@@ -89,22 +89,22 @@ DataDirectoryIndex :: enum u64 {
 	BaseReloc = 5,
 }
 
-has_range :: proc "contextless" (data: []u8, offset, size: u64) -> bool {
+has_range :: proc "contextless" (data: []byte, offset, size: u64) -> bool {
 	length := u64(len(data))
 	return offset <= length && size <= length - offset
 }
 
-read_u16 :: proc "contextless" (data: []u8, offset: u64) -> u16 {
+read_u16 :: proc "contextless" (data: []byte, offset: u64) -> u16 {
 	i := int(offset)
 	return u16(data[i]) | u16(data[i + 1]) << 8
 }
 
-read_u32 :: proc "contextless" (data: []u8, offset: u64) -> u32 {
+read_u32 :: proc "contextless" (data: []byte, offset: u64) -> u32 {
 	i := int(offset)
 	return u32(data[i]) | u32(data[i + 1]) << 8 | u32(data[i + 2]) << 16 | u32(data[i + 3]) << 24
 }
 
-read_u64 :: proc "contextless" (data: []u8, offset: u64) -> u64 {
+read_u64 :: proc "contextless" (data: []byte, offset: u64) -> u64 {
 	return u64(read_u32(data, offset)) | u64(read_u32(data, offset + 4)) << 32
 }
 
@@ -118,11 +118,11 @@ align_up :: proc "contextless" (value, alignment: u64) -> (u64, bool) {
 }
 
 pe_name_hash :: proc(s: string) -> u64 {
-	return hash.fnv64a(transmute([]u8)s)
+	return hash.fnv64a(transmute([]byte)s)
 }
 
 parse_pe :: proc(
-	data: []u8,
+	data: []byte,
 ) -> (
 	image: PeImage,
 	sections: [dynamic; MAX_SECTIONS]PeSection,

@@ -7,12 +7,12 @@ Bytecode :: struct {
 	image: PeImage,
 }
 
-registry: struct {
+Registry :: struct {
 	data: map[string]Bytecode,
 	lock: spinlock.Spinlock,
 }
 
-load :: proc(data: []u8) -> (bc: Bytecode, ok: bool) {
+load :: proc(data: []byte) -> (bc: Bytecode, ok: bool) {
 	image, sections, parseErr := parse_pe(data)
 	if parseErr != .None do return {}, false
 
@@ -22,24 +22,24 @@ load :: proc(data: []u8) -> (bc: Bytecode, ok: bool) {
 	return Bytecode{base = base, image = image}, true
 }
 
-store :: proc(name: string, bc: Bytecode) {
-	registryGuards := [][]u8{mem.ptr_to_bytes(&registry)}
+store :: proc(registry: ^Registry, name: string, bc: Bytecode) {
+	registryGuards := [][]byte{mem.ptr_to_bytes(registry)}
 	spinlock.lock(&registry.lock, registryGuards)
 	registry.data[name] = bc
 	spinlock.unlock(&registry.lock, registryGuards)
 }
 
-get :: proc(name: string) -> (bc: Bytecode, found: bool) {
-	registryGuards := [][]u8{mem.ptr_to_bytes(&registry)}
+get :: proc(registry: ^Registry, name: string) -> (bc: Bytecode, found: bool) {
+	registryGuards := [][]byte{mem.ptr_to_bytes(registry)}
 	spinlock.lock(&registry.lock, registryGuards)
 	bc, found = registry.data[name]
 	spinlock.unlock(&registry.lock, registryGuards)
 	return
 }
 
-register :: proc(name: string, data: []u8) -> (bc: Bytecode, ok: bool) {
+register :: proc(registry: ^Registry, name: string, data: []byte) -> (bc: Bytecode, ok: bool) {
 	bc = load(data) or_return
-	store(name, bc)
+	store(registry, name, bc)
 	return bc, true
 }
 

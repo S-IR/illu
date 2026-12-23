@@ -1,7 +1,7 @@
 package pe
 
 find_data_directory :: proc(
-	data: []u8,
+	data: []byte,
 	optionalOffset, sizeOfOptionalHeader: u64,
 	index: DataDirectoryIndex,
 ) -> (
@@ -21,7 +21,7 @@ find_data_directory :: proc(
 	return read_u32(data, dirOffset), read_u32(data, dirOffset + 4)
 }
 
-read_cstr :: proc(data: []u8, offset: u64) -> (string, bool) {
+read_cstr :: proc(data: []byte, offset: u64) -> (string, bool) {
 	i := int(offset)
 	if i < 0 || i >= len(data) do return "", false
 	start := i

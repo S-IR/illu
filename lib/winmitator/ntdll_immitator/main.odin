@@ -35,25 +35,35 @@ GetProcessHeap :: proc "c" () -> rawptr {
 
 processHeap: alloc.Heap
 
+HeapAllocHeader :: struct #align (64) {
+	totalSize: int,
+}
+
 @(export)
 HeapAlloc :: proc "c" (heap: rawptr, flags: u32, size: uint) -> rawptr {
 	context = runtime.default_context()
-	p, err := alloc.heap_alloc(&processHeap, int(size), 0, true)
+	if size > uint(max(int)) - size_of(HeapAllocHeader) do return nil
+	totalSize := int(size) + size_of(HeapAllocHeader)
+	p, err := alloc.heap_alloc(&processHeap, totalSize, align_of(HeapAllocHeader), true)
 	if err != {} do return nil
-	return p
+	header := (^HeapAllocHeader)(p)
+	header.totalSize = totalSize
+	return rawptr(uintptr(p) + size_of(HeapAllocHeader))
 }
 
 @(export)
 HeapFree :: proc "c" (heap: rawptr, flags: u32, mem: rawptr) -> i32 {
 	context = runtime.default_context()
-	alloc.heap_free(&processHeap, mem, 0)
+	if mem == nil do return 1
+	header := (^HeapAllocHeader)(uintptr(mem) - size_of(HeapAllocHeader))
+	alloc.heap_free(&processHeap, header, header.totalSize)
 	return 1
 }
 
 @(export)
 RtlMoveMemory :: proc "c" (dst: rawptr, src: rawptr, n: uint) {
-	d := ([^]u8)(dst)
-	s := ([^]u8)(src)
+	d := ([^]byte)(dst)
+	s := ([^]byte)(src)
 	if uintptr(dst) < uintptr(src) {
 		for i in 0 ..< n do d[i] = s[i]
 	} else {
@@ -68,7 +78,7 @@ RtlCopyMemory :: proc "c" (dst: rawptr, src: rawptr, n: uint) {
 
 @(export)
 RtlZeroMemory :: proc "c" (dst: rawptr, n: uint) {
-	d := ([^]u8)(dst)
+	d := ([^]byte)(dst)
 	for i in 0 ..< n do d[i] = 0
 }
 

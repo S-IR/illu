@@ -6,6 +6,7 @@ import "../../lib/shared"
 import "../../lib/spinlock"
 import "../../uefi"
 import "../print"
+import "base:intrinsics"
 import "core:mem"
 import "core:slice"
 PMM :: struct #all_or_none {
@@ -165,7 +166,44 @@ refs_fill :: proc "contextless" (p: ^PMM, start, end: u64, value: u32) {
 	assert_contextless(start <= end && end <= p.totalPages)
 	for &r in p.refs[start:end] do r = value
 }
+refs_add :: proc(p: ^PMM, phys, bytes: u64) {
+	assert(phys % shared.PAGE_SIZE == 0)
+	assert(bytes % shared.PAGE_SIZE == 0)
 
+	for offset: u64 = 0; offset < bytes; offset += shared.PAGE_SIZE {
+		page := (phys + offset) / shared.PAGE_SIZE
+		if page >= p.totalPages do continue
+		if p.refs[page] == REFS_NOT_RAM do continue
+		old := intrinsics.atomic_add(&p.refs[page], 1)
+		assert(old + 1 < REFS_NOT_RAM)
+	}
+}
+refs_remove :: proc(p: ^PMM, phys, bytes: u64) {
+	assert(phys % shared.PAGE_SIZE == 0)
+	assert(bytes % shared.PAGE_SIZE == 0)
+
+	for offset: u64 = 0; offset < bytes; offset += shared.PAGE_SIZE {
+		page := (phys + offset) / shared.PAGE_SIZE
+		if page >= p.totalPages do continue
+		if p.refs[page] == REFS_NOT_RAM do continue
+		old := intrinsics.atomic_sub(&p.refs[page], 1)
+		assert(old > 0)
+	}
+}
+refs_claim :: proc(p: ^PMM, phys, bytes: u64) -> bool {
+	assert(phys % shared.PAGE_SIZE == 0)
+	assert(bytes % shared.PAGE_SIZE == 0)
+
+	first := phys / shared.PAGE_SIZE
+	count := bytes / shared.PAGE_SIZE
+	if first >= p.totalPages || count > p.totalPages - first do return false
+	for &ref, i in p.refs[first:first + count] {
+		if _, claimed := intrinsics.atomic_compare_exchange_strong(&ref, 0, 1); claimed do continue
+		refs_remove(p, phys, u64(i) * shared.PAGE_SIZE)
+		return false
+	}
+	return true
+}
 free_pages :: proc "contextless" (p: ^PMM, phys, bytes: u64) {
 	assert_contextless(phys != 0 && phys % shared.PAGE_SIZE == 0)
 	assert_contextless(bytes != 0 && bytes % shared.PAGE_SIZE == 0)

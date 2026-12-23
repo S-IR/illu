@@ -20,15 +20,6 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	assert(adamImg.end > adamImg.base)
 	print.serial_writeln("adam: starting init")
 
-	writablePtrByAdam: ^byte = nil
-	for seg in adamImg.segments {
-		if .W in seg.perms do writablePtrByAdam = (^byte)(uintptr(seg.base))
-	}
-	print.kensure(
-		writablePtrByAdam != nil,
-		"adam_init: cannot find 1 single writable byte by adam",
-	)
-
 	BARS_PER_DEVICE :: len(pci.Device{}.bars)
 	ADAM_OWN_REGIONS :: 3
 	regionsMax := len(adamImg.segments) + len(pciesPhys) * (1 + BARS_PER_DEVICE) + ADAM_OWN_REGIONS
@@ -93,7 +84,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	print.kensure(pagesPhys != 0, "adam_init: domain pages alloc failed")
 	pages := adam_boot_slice(u64, int(pageCount))
 	for &page, i in pages do page = pagesPhys + u64(i) * shared.PAGE_SIZE
-	pd, unused := protdomain_new(pages, writablePtrByAdam, regions[:])
+	pd, unused := protdomain_new(pages, regions[:])
 
 	if len(unused) > 0 do pmm.free_pages(&kernelState.pmm, unused[0], u64(len(unused)) * shared.PAGE_SIZE)
 	adam_boot_slice_free(pages)

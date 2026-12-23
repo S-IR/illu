@@ -120,7 +120,7 @@ queue_io :: proc(
 	q: ^Queue,
 	opcode: IoOpcode,
 	startBlock: u64,
-	bufs: [][]u8,
+	bufs: [][]byte,
 	prpList: []u64,
 	fua: bool,
 ) -> (
@@ -183,7 +183,7 @@ completion_word :: proc(q: ^Queue) -> ^u64 {
 PRP_ENTRIES_PER_PAGE :: shared.PAGE_SIZE / size_of(u64)
 
 @(private)
-prp_page_count :: proc(bufs: [][]u8) -> (pages: int) {
+prp_page_count :: proc(bufs: [][]byte) -> (pages: int) {
 	for buf in bufs {
 		start := uintptr(raw_data(buf))
 		end := start + uintptr(len(buf))

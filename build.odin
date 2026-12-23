@@ -19,27 +19,11 @@ main :: proc() {
 	os.remove_all(BUILD_DIR)
 	os.make_directory_all(BUILD_DIR)
 
-	// when ODIN_DEBUG do run_tests()
-
 	when BUILD_BOOTLOADER do build_bootloader()
 	when BUILD_KERNEL do build_kernel()
 	when BUILD_NTDLL_IMMITATOR do build_ntdll_immitator()
 	when BUILD_FIRSTPE do build_firstpe()
 	when BUILD_ADAM do build_adam()
-}
-
-run_tests :: proc() {
-	exec([]string{"odin", "test", "kernel/pmm", "-debug", "-out:build-dir/pmm-tests"})
-	exec(
-		[]string {
-			"odin",
-			"test",
-			"kernel",
-			"-debug",
-			"-define:KERNEL_BUILD=true",
-			"-out:build-dir/kernel-tests",
-		},
-	)
 }
 
 collect_objs :: proc(dir: string) -> [dynamic]string {

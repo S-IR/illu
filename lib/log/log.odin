@@ -73,7 +73,7 @@ write :: proc "contextless" (
 	// when ODIN_DEBUG {
 	// 	context = runtime.default_context()
 	// 	file := loc.file_path[strings.last_index_byte(loc.file_path, '/') + 1:]
-	// 	lineBuf: [256]u8
+	// 	lineBuf: [256]byte
 	// 	syscalls.syscall_debug_print_userspace(
 	// 		fmt.bprintf(lineBuf[:], "%s:%d %v %v %v", file, loc.line, severity, err, record.args),
 	// 	)

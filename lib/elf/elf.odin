@@ -36,7 +36,7 @@ ElfMachine :: enum u16 {
 }
 
 ElfHdr :: struct #packed {
-	eIdent:    [16]u8,
+	eIdent:    [16]byte,
 	type:      ElfType,
 	machine:   ElfMachine,
 	version:   u32,
@@ -92,7 +92,7 @@ ElfImage :: struct {
 	segments: [dynamic; MAX_SEGMENTS]ElfSegment,
 }
 
-is_valid_elf :: proc "contextless" (ident: [EI_NIDENT]u8) -> bool {
+is_valid_elf :: proc "contextless" (ident: [EI_NIDENT]byte) -> bool {
 	return(
 		ident[ElfIdentIndex.MAG0] == 0x7f &&
 		ident[ElfIdentIndex.MAG1] == 'E' &&
@@ -100,7 +100,7 @@ is_valid_elf :: proc "contextless" (ident: [EI_NIDENT]u8) -> bool {
 		ident[ElfIdentIndex.MAG3] == 'F' \
 	)
 }
-is_64bit :: proc "contextless" (ident: [EI_NIDENT]u8) -> bool {
+is_64bit :: proc "contextless" (ident: [EI_NIDENT]byte) -> bool {
 	return ident[ElfIdentIndex.CLASS] == 2
 }
 #assert(size_of(ElfPhdr) == 56)

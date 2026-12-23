@@ -45,3 +45,6 @@ Never recommend least-work-now options that cost perf or break design long term
 THIS CONTEXT IN THIS FILE IS RELALY IMPORTANT ALWAYS FOLLOW IT TO THE TEETH
 
 it is ESSENTIAL for our proof workflow to both be thorough (give us guarantees that we don't have bugs) and be pragmantic (as easy and fast to use as possible)
+if an .md is deleted THEN IGNORE IT do NOT try TO READ IT THROUGH GIT HISTORY
+STOP GIVING ME WALLS OF TEXT THAT I CANNOT READ. BE WAY WAY WAY WAY WAY WAY WAY WAY WAY WAY LESS VERBOSE
+never in your life do this again: do a task, write a sidenote: what I wrote is garabge and bugged in this this and this. either do a change and admit it works as intended in terms of design or say fro mthe git go no that won't work

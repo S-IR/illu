@@ -59,9 +59,4 @@ serial_write_locked :: proc "contextless" (s: string) {
 
 serial_init_asm :: proc "contextless" () {ah.serial_init_asm()}
 serial_write_byte_asm :: proc "contextless" (c: u8) {ah.serial_write_byte_asm(c)}
-serial_write_bytes :: proc "contextless" (ptr: [^]u8, len: u64) {
-	spinlock.lock(&serialLock, nil)
-	defer spinlock.unlock(&serialLock, nil)
-	for i in 0 ..< len do ah.serial_write_byte_asm(ptr[i])
-}
 

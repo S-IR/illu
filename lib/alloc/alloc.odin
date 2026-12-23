@@ -17,8 +17,9 @@ HeapBlock :: struct {
 	page:       ^HeapBlock,
 }
 Heap :: struct {
-	freeList: ^HeapBlock,
-	lock:     spinlock.Spinlock,
+	freeList:   ^HeapBlock,
+	lock:       spinlock.Spinlock,
+	claimedEnd: u64,
 }
 
 heap_allocator :: proc(heap: ^Heap) -> runtime.Allocator {
@@ -73,8 +74,20 @@ insert_free_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 	}
 	heap.freeList = block
 }
+heap_pages_claim :: proc(heap: ^Heap, count: u64) -> (addr: u64) {
+	claimedEnd := intrinsics.atomic_load(&heap.claimedEnd)
+	near := claimedEnd if claimedEnd != 0 else u64(uintptr(heap))
+	phys, err := pages_claim(count, {.Present, .Write}, near)
+	if err != .None do return 0
+	intrinsics.atomic_store(&heap.claimedEnd, phys + count * shared.PAGE_SIZE)
+	return phys
+}
+heap_pages_release :: proc(addr, count: u64) {
+	err := pages_release(addr, count)
+	assert(err == .None, "heap: page release failed")
+}
 new_heap_page :: proc(heap: ^Heap) -> ^HeapBlock {
-	addr := backend_alloc_pages(1)
+	addr := heap_pages_claim(heap, 1)
 	if addr == 0 do return nil
 
 	block := (^HeapBlock)(uintptr(addr))
@@ -193,7 +206,7 @@ free_small_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 
 	if current == current.page && current.size == u64(shared.PAGE_SIZE) - u64(BLOCK_HEADER_SIZE) {
 		assert(current.next == nil && current.prev == nil, "heap: reclaimed block still linked")
-		backend_free_pages(u64(uintptr(current.page)), 1)
+		heap_pages_release(u64(uintptr(current.page)), 1)
 		return
 	}
 
@@ -206,7 +219,7 @@ small_alloc :: proc(heap: ^Heap, size: int, alignment: int, zeroed: bool) -> (ra
 	}
 
 	requested := align_up(u64(size), u64(BLOCK_HEADER_SIZE))
-	heapGuards := [][]u8{mem.ptr_to_bytes(&heap.freeList)}
+	heapGuards := [][]byte{mem.ptr_to_bytes(&heap.freeList)}
 	spinlock.lock(&heap.lock, heapGuards)
 	defer spinlock.unlock(&heap.lock, heapGuards)
 
@@ -233,7 +246,7 @@ large_alloc :: proc(heap: ^Heap, size: int, zeroed: bool) -> (rawptr, runtime.Al
 
 	pages := max(u64(1), (u64(size) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
 
-	addr := backend_alloc_pages(pages)
+	addr := heap_pages_claim(heap, pages)
 
 	if addr == 0 do return nil, .Out_Of_Memory
 
@@ -245,7 +258,7 @@ large_alloc :: proc(heap: ^Heap, size: int, zeroed: bool) -> (rawptr, runtime.Al
 }
 
 small_resize_in_place :: proc(heap: ^Heap, old: rawptr, size: u64) -> bool {
-	heapGuards := [][]u8{mem.ptr_to_bytes(&heap.freeList)}
+	heapGuards := [][]byte{mem.ptr_to_bytes(&heap.freeList)}
 	spinlock.lock(&heap.lock, heapGuards)
 	defer spinlock.unlock(&heap.lock, heapGuards)
 
@@ -291,7 +304,7 @@ heap_free :: proc(heap: ^Heap, p: rawptr, oldSize: int) {
 
 	if uintptr(p) % uintptr(shared.PAGE_SIZE) == 0 {
 		pages := max(u64(1), (u64(oldSize) + shared.PAGE_SIZE - 1) / shared.PAGE_SIZE)
-		backend_free_pages(u64(uintptr(p)), pages)
+		heap_pages_release(u64(uintptr(p)), pages)
 		return
 	}
 
@@ -299,7 +312,7 @@ heap_free :: proc(heap: ^Heap, p: rawptr, oldSize: int) {
 
 	switch block.magic {
 	case HEAP_MAGIC:
-		heapGuards := [][]u8{mem.ptr_to_bytes(&heap.freeList)}
+		heapGuards := [][]byte{mem.ptr_to_bytes(&heap.freeList)}
 		spinlock.lock(&heap.lock, heapGuards)
 		defer spinlock.unlock(&heap.lock, heapGuards)
 		free_small_block(heap, block)

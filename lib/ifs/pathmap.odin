@@ -12,7 +12,7 @@ PathEntry :: struct {
 
 Pathmap :: map[u128]PathEntry
 path_key :: proc(path: string) -> u128 {
-	return xxhash.XXH3_128_default(transmute([]u8)path)
+	return xxhash.XXH3_128_default(transmute([]byte)path)
 }
 
 path_split :: proc(path: string) -> (parent, name: string) {

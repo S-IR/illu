@@ -37,7 +37,7 @@ UserSaveArea :: struct #align (64) {
 	faultVector, faultError, faultAddress: u64,
 	fsBase:                                u64,
 	_:                                     [7]u64,
-	xsave:                                 [XSAVE_AREA_BYTES]u8,
+	xsave:                                 [XSAVE_AREA_BYTES]byte,
 }
 
 #assert(offset_of(UserSaveArea, rax) == 0)
@@ -94,4 +94,10 @@ CpuInfoPage :: struct {
 
 cpu_infos :: proc "contextless" (page: ^CpuInfoPage) -> []CpuInfo {
 	return ([^]CpuInfo)(&page.cpus)[:page.cpuCount]
+}
+
+shared_refs :: proc "contextless" () -> []u32 {
+	page := (^CpuInfoPage)(uintptr(CPU_INFO_ADDR))
+	refs := ([^]u32)(uintptr(REFS_ADDR))
+	return refs[:page.refsCount]
 }

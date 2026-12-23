@@ -7,7 +7,6 @@ Error :: enum u64 {
 	Timeout,
 	Corrupt,
 	NotFound,
-	//NVME
 	NvmeQueueFull = 0x100,
 	NvmeFailed,
 	NvmeBarNotMemory,
@@ -25,23 +24,19 @@ Error :: enum u64 {
 	NvmeNamespaceEmpty,
 	NvmeNoIoQueues,
 	NvmeIoQueuesExhausted,
-	//GENERAL FS
 	GptNotGpt = 0x200,
 	FsDiskFull = 0x300,
 	FsDirFull,
 	FsOutOfRange,
 	FsDiskFileFull,
 	FsNameAlreadyExists,
-	//SYSCALL
 	InvalidHandle = 0x400,
 	NoPermission,
 	NotOwned,
 	InvalidRegionCount,
 	InvalidRegion,
 	InvalidOp,
-	InvalidPageSize,
 	InvalidSize,
-	AddressInUse,
 	InvalidCpu,
 	InvalidSaveArea,
 	AlreadyOnCpu,
@@ -58,12 +53,9 @@ Error :: enum u64 {
 	Busy,
 	NoTablePage,
 	CpuFull,
-
-	//Elf
 	ElfTooSmallFile = 0x500,
 	ElfNotValid,
 	ElfNot64Bit,
 	ElfNotLittleEndian,
 	ElfWrongMachine,
-	ElfDidNotFindFn,
 }

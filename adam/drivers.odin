@@ -86,7 +86,7 @@ adam_dispatch_pci_device :: proc(
 			nvmeDisk.rings = nvme_rings_create(&nvmeDisk.dev, blockCount) or_return
 			disk: diskhelpers.Disk
 			{
-				addrGuards := [][]u8{mem.ptr_to_bytes(&gs.nextMadeUpAddr)}
+				addrGuards := [][]byte{mem.ptr_to_bytes(&gs.nextMadeUpAddr)}
 				spinlock.lock(&gs.nextMadeUpAddr.lock, addrGuards)
 				defer spinlock.unlock(&gs.nextMadeUpAddr.lock, addrGuards)
 				used: int
@@ -101,7 +101,7 @@ adam_dispatch_pci_device :: proc(
 				gs.nextMadeUpAddr.v += u64(used)
 			}
 			{
-				diskGuards := [][]u8{mem.ptr_to_bytes(&disks), mem.slice_to_bytes(disks.v[:])}
+				diskGuards := [][]byte{mem.ptr_to_bytes(&disks), mem.slice_to_bytes(disks.v[:])}
 				spinlock.lock(&disks.lock, diskGuards)
 				defer spinlock.unlock(&disks.lock, diskGuards)
 				if _, err := append(&disks.v, disk); err != nil do return .Failed, .OutOfMemory

@@ -26,7 +26,7 @@ _start :: proc "c" () {
 
 	writeOk := false
 	if p != nil {
-		bytes := (^[64]u8)(p)
+		bytes := (^[64]byte)(p)
 		for i in 0 ..< 64 do bytes[i] = u8(i)
 		writeOk = true
 		for i in 0 ..< 64 do if bytes[i] != u8(i) do writeOk = false

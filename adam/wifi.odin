@@ -52,7 +52,7 @@ networkRegistry := struct {
 	lock:  spinlock.Spinlock,
 }{}
 wifi_register :: proc(device: WifiDevice) -> (err: runtime.Allocator_Error) {
-	registryGuards := [][]u8{mem.ptr_to_bytes(&networkRegistry), mem.slice_to_bytes(networkRegistry.wifis[:])}
+	registryGuards := [][]byte{mem.ptr_to_bytes(&networkRegistry), mem.slice_to_bytes(networkRegistry.wifis[:])}
 	spinlock.lock(&networkRegistry.lock, registryGuards)
 	defer spinlock.unlock(&networkRegistry.lock, registryGuards)
 
@@ -102,13 +102,13 @@ wifi_configure_io :: proc(device: ^WifiDevice, dma: WifiDma) -> bool {
 	return false
 }
 
-rtl8822be_send :: proc(state: ^RTL8822BE_State, frame: []u8) -> WifiError {
+rtl8822be_send :: proc(state: ^RTL8822BE_State, frame: []byte) -> WifiError {
 	if state == nil || state.txDma == nil || state.txSlots < 2 || state.txSlotSize < 2048 {
 		return .NotReady
 	}
 	if u32(len(frame)) + 48 > state.txSlotSize do return .InvalidFrame
 
-	txGuards := [][]u8{mem.ptr_to_bytes(&state.txHead), mem.byte_slice(state.txDma, int(state.txSlots) * (16 + int(state.txSlotSize)))}
+	txGuards := [][]byte{mem.ptr_to_bytes(&state.txHead), mem.byte_slice(state.txDma, int(state.txSlots) * (16 + int(state.txSlotSize)))}
 	spinlock.lock(&state.txLock, txGuards)
 	defer spinlock.unlock(&state.txLock, txGuards)
 
@@ -131,13 +131,13 @@ rtl8822be_send :: proc(state: ^RTL8822BE_State, frame: []u8) -> WifiError {
 	return .None
 }
 
-rtl8822be_poll :: proc(state: ^RTL8822BE_State, buffer: []u8) -> (WifiError, int) {
+rtl8822be_poll :: proc(state: ^RTL8822BE_State, buffer: []byte) -> (WifiError, int) {
 	if state == nil || state.rxDma == nil || state.rxSlots < 2 || state.rxSlotSize == 0 {
 		return .NotReady, 0
 	}
 	if len(buffer) == 0 do return .InvalidFrame, 0
 
-	rxGuards := [][]u8{mem.ptr_to_bytes(&state.rxTail), mem.byte_slice(state.rxDma, int(state.rxSlots) * (8 + int(state.rxSlotSize)))}
+	rxGuards := [][]byte{mem.ptr_to_bytes(&state.rxTail), mem.byte_slice(state.rxDma, int(state.rxSlots) * (8 + int(state.rxSlotSize)))}
 	spinlock.lock(&state.rxLock, rxGuards)
 	defer spinlock.unlock(&state.rxLock, rxGuards)
 
@@ -156,7 +156,7 @@ rtl8822be_poll :: proc(state: ^RTL8822BE_State, buffer: []u8) -> (WifiError, int
 	return .None, int(count)
 }
 
-wifi_send :: proc(device: ^WifiDevice, frame: []u8) -> WifiError {
+wifi_send :: proc(device: ^WifiDevice, frame: []byte) -> WifiError {
 	if device == nil do return .InvalidDevice
 	if len(frame) == 0 do return .InvalidFrame
 
@@ -168,7 +168,7 @@ wifi_send :: proc(device: ^WifiDevice, frame: []u8) -> WifiError {
 	return .InvalidDevice
 }
 
-wifi_poll :: proc(device: ^WifiDevice, buffer: []u8) -> (WifiError, int) {
+wifi_poll :: proc(device: ^WifiDevice, buffer: []byte) -> (WifiError, int) {
 	if device == nil do return .InvalidDevice, 0
 	if len(buffer) == 0 do return .InvalidFrame, 0
 

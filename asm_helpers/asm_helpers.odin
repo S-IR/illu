@@ -35,9 +35,6 @@ foreign _ {
 	read_cr4 :: proc() -> u64 ---
 	write_cr4 :: proc(val: u64) ---
 
-	invlpg_asm :: proc(addr: u64) ---
-	zero_nontemporal :: proc(dst: rawptr, bytes: u64) ---
-	verw_mitigate_asm :: proc() ---
 
 	wrmsr_asm :: proc(msr: u32, value: u64) ---
 	rdmsr_asm :: proc(msr: u32) -> u64 ---
@@ -54,8 +51,6 @@ foreign _ {
 	outb :: proc(port: u16, val: u8) ---
 	inb :: proc(port: u16) -> u8 ---
 	cpu_pause :: proc() ---
-
-	read_rbp :: proc() -> u64 ---
 
 }
 

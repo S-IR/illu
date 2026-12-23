@@ -4,16 +4,16 @@ MBR_SIGNATURE :: u16(0xAA55)
 MBR_OS_TYPE_GPT_PROTECTIVE :: u8(0xEE)
 MbrPartitionRecord :: struct #packed {
 	bootIndicator: u8,
-	startingChs:   [3]u8,
+	startingChs:   [3]byte,
 	osType:        u8,
-	endingChs:     [3]u8,
+	endingChs:     [3]byte,
 	startingLba:   u32,
 	sizeInLba:     u32,
 }
 #assert(size_of(MbrPartitionRecord) == 16)
 
 Mbr :: struct #packed {
-	bootCode:            [440]u8,
+	bootCode:            [440]byte,
 	uniqueDiskSignature: u32,
 	unknown:             u16,
 	partitions:          [4]MbrPartitionRecord,

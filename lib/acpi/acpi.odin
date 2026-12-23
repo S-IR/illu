@@ -3,26 +3,26 @@ package acpi
 import "base:intrinsics"
 
 Rsdp :: struct #packed {
-	signature:   [8]u8,
+	signature:   [8]byte,
 	checksum:    u8,
-	oemId:       [6]u8,
+	oemId:       [6]byte,
 	revision:    u8,
 	rsdtAddr:    u32,
 	length:      u32,
 	xsdtAddr:    u64,
 	extChecksum: u8,
-	reserved:    [3]u8,
+	reserved:    [3]byte,
 }
 
 Header :: struct #packed {
-	signature:       [4]u8,
+	signature:       [4]byte,
 	length:          u32,
 	revision:        u8,
 	checksum:        u8,
-	oemId:           [6]u8,
-	oemTableId:      [8]u8,
+	oemId:           [6]byte,
+	oemTableId:      [8]byte,
 	oemRevision:     u32,
-	creatorId:       [4]u8,
+	creatorId:       [4]byte,
 	creatorRevision: u32,
 }
 
@@ -34,7 +34,7 @@ McfgEntry :: struct #packed {
 	reserved:     u32,
 }
 
-find_table :: proc "contextless" (rsdp: ^Rsdp, sig: [4]u8) -> ^Header {
+find_table :: proc "contextless" (rsdp: ^Rsdp, sig: [4]byte) -> ^Header {
 	if rsdp.revision >= 2 {
 		xsdt := (^Header)(uintptr(rsdp.xsdtAddr))
 		numEntries := (xsdt.length - u32(size_of(Header))) / 8

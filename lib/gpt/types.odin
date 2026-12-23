@@ -3,7 +3,7 @@ package gpt
 
 SIGNATURE :: u64(0x5452_4150_2049_4645) // "EFI PART"
 HEADER_BLOCK_LOCATION :: 1
-Guid :: [16]u8
+Guid :: [16]byte
 
 Header :: struct #packed {
 	signature:                u64,

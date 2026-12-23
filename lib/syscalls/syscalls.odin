@@ -9,13 +9,10 @@ MemRegion :: struct #packed {
 	pageSize:            lmem.PageSize,
 	flags:               lmem.PageFlags,
 }
-MMapRegion :: struct #packed {
-	pageSize: lmem.PageSize,
-	count:    u64,
-	flags:    lmem.PageFlags,
-}
 ILLU_SYSCALL_BIT :: u64(1) << 63
 MAX_REGIONS_PER_CALL :: 64
+MAX_TABLES_PER_CALL :: 256
+CLAIM_FLAGS :: lmem.PageFlags{.Present, .User, .Write, .NX}
 DEBUG_PRINT_MAX :: 256
 SchedulerEnterReason :: enum u64 {
 	Start,
@@ -25,8 +22,7 @@ SchedulerEnterReason :: enum u64 {
 
 
 Syscall :: enum u64 {
-	MMap = ILLU_SYSCALL_BIT,
-	ProtDomainCreate,
+	ProtDomainCreate = ILLU_SYSCALL_BIT,
 	ProtDomainEdit,
 	ProtDomainDestroy,
 	GrantSpawn,
@@ -45,15 +41,15 @@ Syscall :: enum u64 {
 MemRegionOp :: enum u8 {
 	Add,
 	Delete,
+	Claim,
 }
 KERNEL_BUILD :: #config(KERNEL_BUILD, false)
 
 when !KERNEL_BUILD {
 	@(default_calling_convention = "sysv")
 	foreign _ {
-		syscall_mmap :: proc(regionsPtr: u64, regionCount: u64) -> (err: u64, addr: u64) ---
-		syscall_prot_domain_create :: proc(authorityPtr, regionsPtr, count: u64) -> (err: u64, handle: int) ---
-		syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op: u64) -> (err: u64) ---
+		syscall_prot_domain_create :: proc(regionsPtr, count: u64) -> (err: u64, handle: int) ---
+		syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op, tablesPtr, tablesCount: u64) -> (err: u64) ---
 		syscall_prot_domain_destroy :: proc(handle: int) -> (err: u64) ---
 		syscall_grant_spawn :: proc(handle: int, cpu: u64, saveArea: u64, weight: u64, entry: u64) -> (err: u64) ---
 		syscall_grant_edit :: proc(handle: int, cpu: u64, weight: u64) -> (err: u64) ---
@@ -111,32 +107,13 @@ when !KERNEL_BUILD {
 		syscall_debug_print(raw_data(label), u64(len(label)), value)
 	}
 
-	syscall_mmap_userspace :: proc "contextless" (
-		regions: []MMapRegion,
-	) -> (
-		addr: rawptr,
-		err: shared.Error,
-	) {
-		if regions == nil || len(regions) == 0 do return nil, .InvalidSize
-
-		rawErr, rawAddr := syscall_mmap(u64(uintptr(raw_data(regions))), u64(len(regions)))
-		return rawptr(uintptr(rawAddr)), shared.Error(rawErr)
-	}
-
-	mem_free_userspace :: proc "contextless" (phys: u64) -> shared.Error {
-		regions := [1]MemRegion{{phys = phys}}
-		return syscall_prot_domain_edit_userspace(max(int), regions[:], .Delete)
-	}
-
 	syscall_prot_domain_create_userspace :: proc "contextless" (
-		authorityPtr: rawptr,
 		regions: []MemRegion,
 	) -> (
 		handle: int,
 		err: shared.Error,
 	) {
 		rawErr, rawHandle := syscall_prot_domain_create(
-			u64(uintptr(authorityPtr)),
 			u64(uintptr(raw_data(regions))),
 			u64(len(regions)),
 		)
@@ -147,6 +124,7 @@ when !KERNEL_BUILD {
 		handle: int,
 		regions: []MemRegion,
 		op: MemRegionOp,
+		tables: []u64 = nil,
 	) -> (
 		err: shared.Error,
 	) {
@@ -156,6 +134,8 @@ when !KERNEL_BUILD {
 				u64(uintptr(raw_data(regions))),
 				u64(len(regions)),
 				u64(op),
+				u64(uintptr(raw_data(tables))),
+				u64(len(tables)),
 			),
 		)
 	}
@@ -168,14 +148,4 @@ when !KERNEL_BUILD {
 		return shared.Error(syscall_prot_domain_destroy(handle))
 	}
 
-}
-
-descriptor_offset :: proc(regions: []MMapRegion, index: int) -> u64 {
-	offset: u64 = 0
-	for r, i in regions[:index + 1] {
-		pageBytes := lmem.page_bytes(r.pageSize)
-		offset = (offset + pageBytes - 1) & ~(pageBytes - 1)
-		if i < index do offset += r.count * pageBytes
-	}
-	return offset
 }
