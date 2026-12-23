@@ -1,0 +1,15 @@
+┌─────┬────────────────────────────────────────────────────────────────────────────────────────────┬────────────────────────────────────────────────────┬───────────────────────────────────┐
+│  #  │                                            read                                            │                    what you get                    │               free                │
+├─────┼────────────────────────────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────┼───────────────────────────────────┤
+│ 1   │ Introduction to Algorithms (3rd ed.), section 8.1 and section 9.1. A few pages each        │ the sorting lower bound and the min-and-max bound. │ no, but libraries have it         │
+│     │                                                                                            │  The basic "nothing faster" proof method           │                                   │
+├─────┼────────────────────────────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────┼───────────────────────────────────┤
+│ 2   │ MacKay, Information Theory, Inference, and Learning Algorithms, the weighing puzzle (12    │ your entropy idea made exact: bits per measurement │ yes, on the author's site         │
+│     │ balls, find the odd one) near the start of ch. 4. Not certain of the chapter number        │  give the lower bound                              │                                   │
+├─────┼────────────────────────────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────┼───────────────────────────────────┤
+│ 3   │ Arora & Barak, Computational Complexity: A Modern Approach, ch. 12 "Decision trees"        │ the general reads/answers language, with real      │ draft PDF on the authors' site;   │
+│     │                                                                                            │ proofs                                             │ not certain it's still there      │
+├─────┼────────────────────────────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────┼───────────────────────────────────┤
+│ 4   │ Same book, ch. 15 "Proof complexity". Then Nordström, "On the Interplay Between Proof      │ the same language applied to SAT solvers: proven   │ yes                               │
+│     │ Complexity and SAT Solving"                                                                │ lower bounds on how fast CDCL can be               │                                   │
+└─────┴────────────────────────────────────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────┴────────────────────────────

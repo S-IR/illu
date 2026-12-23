@@ -17,11 +17,12 @@
 - The user asserts with shared.assert on bad input on purpose (dev: panic at the failing check). Do not flag that.
 
 ## What the user has understood
-Nodes are formulas, not values. a/b are operand nodes. Same index = same formula. Extract, Concat, Zext, Ult. A Var is any input. eval plugs numbers into the formulas. Lines (clauses) are lits joined with "or" and all lines must hold. cnf_and's 3 lines define its new bit. We ask the solver for a failing input: found = Fail, none exists = Proven. propagate = forced bits, solve = guess, undo, flip. A jump forks into paths (told, not built yet). Clause learning was only mentioned.
+Nodes are formulas, not values. a/b are operand nodes. Same index = same formula. Extract, Concat, Zext, Ult. A Var is any input. eval plugs numbers into the formulas. Lines (clauses) are lits joined with "or" and all lines must hold. cnf_and's 3 lines define its new bit. We ask the solver for a failing input: found = Fail, none exists = Proven. propagate = forced bits, solve = guess, undo, flip. A jump forks into paths (told, not built yet). Clause learning is understood and written by the user (solver_blame, solver_learn, reasons, levels, undo to a level): the user's own framing is "remember dead configs", and `? 0 ? ? 0` (store only the bits that mattered) is what made it click. Guessing the most blamed bit (activity) is written too.
+Next (2026-12-21): watched lines in solver_propagate, then Add/And nodes and the ranges_overlap spec with Spec.assume, then a simplifier. Measured in a scratch copy: ranges_overlap with "sums do not wrap" needs both activity and watched lines (each alone: no answer in 40 s, both: 2.4 s). Without the assume it Fails, because phys + size wraps; the kernel is safe because mem_region_valid rejects wrapping regions.
 We say "line" for clause.
 
 ## Where things are
-- Prover state and next steps: proof-design.md (Progress + Next).
+- Prover design: proof-design.md (max ~7 lines, user rule 2026-12-21: current design only, no progress log). Prover state: read the code in prove/.
 - Build/regenerate Zydis + bindings: prove/README.md.
 - Iterate: `odin run prove/build` from repo root.
 
