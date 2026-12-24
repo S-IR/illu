@@ -8,14 +8,14 @@ import "core:fmt"
 serialLock: spinlock.Spinlock
 
 serial_write :: proc "contextless" (s: string) {
-	spinlock.lock(&serialLock, nil)
-	defer spinlock.unlock(&serialLock, nil)
+	spinlock.lock(&serialLock)
+	defer spinlock.unlock(&serialLock)
 	for i := 0; i < len(s); i += 1 do ah.serial_write_byte_asm(s[i])
 }
 
 serial_write_hex :: proc "contextless" (value: u64) {
-	spinlock.lock(&serialLock, nil)
-	defer spinlock.unlock(&serialLock, nil)
+	spinlock.lock(&serialLock)
+	defer spinlock.unlock(&serialLock)
 	serial_write_locked("0x")
 	for i := 60; i >= 0; i -= 4 {
 		nibble := (value >> uint(i)) & 0xF
@@ -28,8 +28,8 @@ serial_write_hex :: proc "contextless" (value: u64) {
 }
 
 serial_write_u64 :: proc "contextless" (value: u64) {
-	spinlock.lock(&serialLock, nil)
-	defer spinlock.unlock(&serialLock, nil)
+	spinlock.lock(&serialLock)
+	defer spinlock.unlock(&serialLock)
 	divisor: u64 = 1_000_000_000_000_000_000
 	v := value
 	started := false
@@ -45,8 +45,8 @@ serial_write_u64 :: proc "contextless" (value: u64) {
 }
 
 serial_writeln :: proc "contextless" (s: string) {
-	spinlock.lock(&serialLock, nil)
-	defer spinlock.unlock(&serialLock, nil)
+	spinlock.lock(&serialLock)
+	defer spinlock.unlock(&serialLock)
 	serial_write_locked(s)
 	ah.serial_write_byte_asm('\r')
 	ah.serial_write_byte_asm('\n')

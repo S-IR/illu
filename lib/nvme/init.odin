@@ -5,11 +5,19 @@ import "../clock"
 import "../lmem"
 import "../pci"
 import "../shared"
+import "../userschedule"
 import "core:container/bit_array"
 
 #assert(ADMIN_QUEUE_DEPTH * size_of(Command) <= shared.PAGE_SIZE)
 
-init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: shared.Error) {
+init :: proc(
+	infos: ^userschedule.CpuInfoPage,
+	pciDevice: ^pci.Device,
+) -> (
+	device: Device,
+	blockCount: u64,
+	err: shared.Error,
+) {
 	bar := pciDevice.bars[0]
 	if !bar.isMemory || bar.addr == 0 do return {}, 0, .NvmeBarNotMemory
 
@@ -23,7 +31,7 @@ init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: s
 	regs := Controller{([^]byte)(uintptr(bar.addr))}
 	cap := read_cap(regs)
 	if cap.to == 0 do return {}, 0, .NvmeCapTimeoutZero
-	controller_disable(regs, cap) or_return
+	controller_disable(infos, regs, cap) or_return
 
 	if cap.mpsmin != 0 do return {}, 0, .NvmePageSizeUnsupported
 	if cap.cssNcss == 0 && cap.cssIocss == 0 do return {}, 0, .NvmeCommandSetUnsupported
@@ -42,10 +50,11 @@ init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: s
 	adminCq := pages + shared.PAGE_SIZE
 	ident := pages + 2 * shared.PAGE_SIZE
 	defer if err != .None {
-		_ = controller_disable(regs, cap)
+		_ = controller_disable(infos, regs, cap)
 		delete(pagesBuf)
 	}
 
+	device.infos = infos
 	device.regs = regs
 	device.cap = cap
 	device.adminPages = pagesBuf
@@ -69,7 +78,7 @@ init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: s
 	write_cc(regs, cc)
 	cc.en = 1
 	write_cc(regs, cc)
-	enableDeadline := ready_deadline(cap)
+	enableDeadline := ready_deadline(infos, cap)
 	for read_csts(regs).rdy == 0 {
 		if read_csts(regs).cfs != 0 do return {}, 0, .NvmeControllerFatal
 		if clock.expired(enableDeadline) do return {}, 0, .NvmeEnableTimeout
@@ -142,13 +151,13 @@ init :: proc(pciDevice: ^pci.Device) -> (device: Device, blockCount: u64, err: s
 	return device, blockCount, .None
 }
 
-controller_disable :: proc(regs: Controller, cap: CAP) -> shared.Error {
+controller_disable :: proc(infos: ^userschedule.CpuInfoPage, regs: Controller, cap: CAP) -> shared.Error {
 	cc := read_cc(regs)
 	if cc.en != 0 {
 		cc.en = 0
 		write_cc(regs, cc)
 	}
-	deadline := ready_deadline(cap)
+	deadline := ready_deadline(infos, cap)
 	for read_csts(regs).rdy != 0 {
 		if clock.expired(deadline) do return .NvmeDisableTimeout
 	}
@@ -168,12 +177,12 @@ queue_pair_create :: proc(device: ^Device, msixRow: u16) -> (info: QueueInfo, er
 	sqPages, cqPages := queue_pair_pages(device)
 
 	QUEUE_FLAGS :: lmem.PageFlags{.Present, .Write, .NX}
-	sq := alloc.pages_claim(sqPages, QUEUE_FLAGS, u64(uintptr(raw_data(device.adminPages)))) or_return
+	sq := alloc.pages_claim(device.infos, sqPages, QUEUE_FLAGS, u64(uintptr(raw_data(device.adminPages)))) or_return
 	defer if err != .None {
 		sqReleaseErr := alloc.pages_release(sq, sqPages)
 		assert(sqReleaseErr == .None)
 	}
-	cq := alloc.pages_claim(cqPages, QUEUE_FLAGS, sq) or_return
+	cq := alloc.pages_claim(device.infos, cqPages, QUEUE_FLAGS, sq) or_return
 	defer if err != .None {
 		cqReleaseErr := alloc.pages_release(cq, cqPages)
 		assert(cqReleaseErr == .None)

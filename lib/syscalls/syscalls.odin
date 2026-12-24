@@ -28,7 +28,6 @@ Syscall :: enum u64 {
 	GrantSpawn,
 	GrantEdit,
 	WaitOn,
-	ContractCreate,
 	ContractMemoryAccess,
 	RingCreate,
 	RingSubmit,
@@ -48,7 +47,7 @@ KERNEL_BUILD :: #config(KERNEL_BUILD, false)
 when !KERNEL_BUILD {
 	@(default_calling_convention = "sysv")
 	foreign _ {
-		syscall_prot_domain_create :: proc(regionsPtr, count: u64) -> (err: u64, handle: int) ---
+		syscall_prot_domain_create :: proc(regionsPtr, count, pagesPtr, pagesCount: u64) -> (err: u64, handle: int) ---
 		syscall_prot_domain_edit :: proc(handle: int, regionsPtr, count, op, tablesPtr, tablesCount: u64) -> (err: u64) ---
 		syscall_prot_domain_destroy :: proc(handle: int) -> (err: u64) ---
 		syscall_grant_spawn :: proc(handle: int, cpu: u64, saveArea: u64, weight: u64, entry: u64) -> (err: u64) ---
@@ -56,9 +55,8 @@ when !KERNEL_BUILD {
 		syscall_wait_on :: proc(addr, oldValue, deadline: u64) -> (err: u64) ---
 		cpu_current_index :: proc() -> u32 ---
 		user_resume :: proc() ---
-		syscall_contract_create :: proc(handle, phys, size, descPtr: u64) -> (err: u64) ---
 		syscall_contract_memory_access :: proc(dst, buf, len, dir: u64) -> (err: u64) ---
-		syscall_ring_create :: proc(descPtr: u64) -> (err: u64, handle: int) ---
+		syscall_ring_create :: proc(descPtr, tablesPtr, tablesCount: u64) -> (err: u64, handle: int) ---
 		syscall_ring_submit :: proc(handle: int, entriesPtr, n, tokensOutPtr: u64) -> (err: u64, accepted: u64) ---
 		syscall_ring_reap :: proc(handle: int, tokensPtr, n, outPtr: u64) -> (err: u64, finished: u64) ---
 		syscall_ring_destroy :: proc(handle: int) -> (err: u64) ---
@@ -109,6 +107,7 @@ when !KERNEL_BUILD {
 
 	syscall_prot_domain_create_userspace :: proc "contextless" (
 		regions: []MemRegion,
+		pages: []u64,
 	) -> (
 		handle: int,
 		err: shared.Error,
@@ -116,6 +115,8 @@ when !KERNEL_BUILD {
 		rawErr, rawHandle := syscall_prot_domain_create(
 			u64(uintptr(raw_data(regions))),
 			u64(len(regions)),
+			u64(uintptr(raw_data(pages))),
+			u64(len(pages)),
 		)
 		return rawHandle, shared.Error(rawErr)
 	}

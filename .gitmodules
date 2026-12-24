@@ -1,3 +1,0 @@
-[submodule "prove/zydis"]
-	path = prove/zydis
-	url = https://github.com/zyantific/zydis

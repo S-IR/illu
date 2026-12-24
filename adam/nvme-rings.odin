@@ -1,4 +1,5 @@
 package adam
+import "../lib/alloc"
 import "../lib/diskhelpers"
 import "../lib/nvme"
 import "../lib/shared"
@@ -28,10 +29,7 @@ nvme_rings_create :: proc(
 	rings: diskhelpers.NvmeRings,
 	err: shared.Error,
 ) {
-	cpus := userschedule.cpu_infos(
-		(^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR)),
-	)
-	n := len(cpus)
+	n := len(userschedule.cpu_infos(cpuInfos))
 	assert(n >= 1)
 
 	defer if err != .None {
@@ -49,7 +47,7 @@ nvme_rings_create :: proc(
 		if qErr == .NvmeIoQueuesExhausted && i > 0 do break
 		if qErr != .None do return rings, qErr
 		desc := nvme.ring_desc(info, rules.rules[:rules.count])
-		handle, cErr := syscalls.syscall_ring_create_userspace(&desc)
+		handle, cErr := alloc.ring_create(cpuInfos, desc, u64(uintptr(info.sq)))
 		if cErr != .None {
 			dErr := nvme.queue_pair_destroy(dev, info)
 			assert(dErr == .None)
@@ -58,4 +56,12 @@ nvme_rings_create :: proc(
 		rings.v[i] = diskhelpers.NvmeRing{handle, info}
 	}
 	return rings, .None
+}
+nvme_ring_share :: proc(ring: diskhelpers.NvmeRing, child: int) -> shared.Error {
+	assert(ring != {})
+	page := u64(ring.handle)
+	region := [1]syscalls.MemRegion {
+		{phys = page, logical = page, size = shared.PAGE_SIZE, pageSize = ._4KB, flags = {.Present}},
+	}
+	return alloc.domain_edit(cpuInfos, child, region[:], .Add, page)
 }

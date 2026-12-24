@@ -10,7 +10,13 @@
     ret
 .endm
 
-SYSCALL_STUB  syscall_prot_domain_create, 0
+.global syscall_prot_domain_create
+syscall_prot_domain_create:
+    # System V arg4 is rcx; syscall arg4 is r10.
+    mov %rcx, %r10
+    movabs $ILLU_SYSCALL_BIT, %rax
+    syscall
+    ret
 
 .global syscall_prot_domain_edit
 syscall_prot_domain_edit:
@@ -35,29 +41,21 @@ SYSCALL_STUB  syscall_grant_edit, 4
 
 SYSCALL_STUB  syscall_wait_on, 5
 
-.global syscall_contract_create
-syscall_contract_create:
+.global syscall_contract_memory_access
+syscall_contract_memory_access:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
     movabs $(ILLU_SYSCALL_BIT + 6), %rax
     syscall
     ret
 
-.global syscall_contract_memory_access
-syscall_contract_memory_access:
-    # System V arg4 is rcx; syscall arg4 is r10.
-    mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 7), %rax
-    syscall
-    ret
-
-SYSCALL_STUB  syscall_ring_create, 8
+SYSCALL_STUB  syscall_ring_create, 7
 
 .global syscall_ring_submit
 syscall_ring_submit:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 9), %rax
+    movabs $(ILLU_SYSCALL_BIT + 8), %rax
     syscall
     ret
 
@@ -65,13 +63,13 @@ syscall_ring_submit:
 syscall_ring_reap:
     # System V arg4 is rcx; syscall arg4 is r10.
     mov %rcx, %r10
-    movabs $(ILLU_SYSCALL_BIT + 10), %rax
+    movabs $(ILLU_SYSCALL_BIT + 9), %rax
     syscall
     ret
 
-SYSCALL_STUB  syscall_ring_destroy, 11
+SYSCALL_STUB  syscall_ring_destroy, 10
 
-SYSCALL_STUB  syscall_ring_wait, 12
+SYSCALL_STUB  syscall_ring_wait, 11
 
 .global cpu_current_index
 cpu_current_index:

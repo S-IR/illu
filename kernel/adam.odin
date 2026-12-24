@@ -96,6 +96,7 @@ adam_init :: proc(adamImg: elf.ElfImage, pciesPhys: []pci.Device) {
 	area.rsi = u64(uintptr(raw_data(pciesPhys)))
 	area.rdx = u64(len(pciesPhys))
 	area.rcx = saveAreaPhys
+	area.r8 = u64(uintptr(kernelState.cpuInfos))
 
 	grantErr := grant_spawn(pd, &kernelState.cpus[0], area, adamImg.entry, userschedule.SCHED_WEIGHT_TOTAL)
 	print.kensure(grantErr == .None, "adam_init: failed to spawn initial grant")

@@ -169,7 +169,7 @@ exception_handler :: proc "c" (frame: ^InterruptFrame) {
 		return
 	}
 	if userMode {
-		spinlock.lock(&kernelState.serialPrintLock, nil)
+		spinlock.lock(&kernelState.serialPrintLock)
 		print.serial_write("domain fault: ")
 		print.serial_write(exceptionNames[frame.interruptNumber])
 		print.serial_write(" at rip=")
@@ -181,7 +181,7 @@ exception_handler :: proc "c" (frame: ^InterruptFrame) {
 		print.serial_write(" domain.pml4=")
 		print.serial_write_hex(gs_read_cpustate().currentGrant.domain.pml4)
 		print.serial_writeln("")
-		spinlock.unlock(&kernelState.serialPrintLock, nil)
+		spinlock.unlock(&kernelState.serialPrintLock)
 		grant_fault(gs_read_cpustate(), frame)
 	}
 

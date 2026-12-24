@@ -71,9 +71,7 @@ cpus_init :: proc(apicIds: []u32) {
 
 	assert(kernelState.cpuInfos != nil)
 	kernelState.cpuInfos.cpuCount = u32(cpuCount)
-	kernelState.cpuInfos.refsCount = kernelState.pmm.totalPages
-	cpu_infos_share()
-	refs_share()
+	kernelState.cpuInfos.refs = kernelState.pmm.refs
 
 	for &cpu, idx in kernelState.cpus {
 		cpu_init(&cpu, apicIds[idx])
@@ -203,32 +201,4 @@ cpu_syscall_init :: proc() {
 
 cpu_infos_bytes :: proc "contextless" (count: int) -> int {
 	return size_of(userschedule.CpuInfoPage) + size_of(userschedule.CpuInfo) * count
-}
-
-cpu_infos_share :: proc() {
-	infosPhys := u64(uintptr(kernelState.cpuInfos))
-	assert(infosPhys % shared.PAGE_SIZE == 0)
-	bytes := u64(cpu_infos_bytes(len(kernelState.cpus)))
-	user_share_readonly(infosPhys, userschedule.CPU_INFO_ADDR, bytes)
-}
-
-refs_share :: proc() {
-	refs := mem.slice_to_bytes(kernelState.pmm.refs)
-	refsPhys := u64(uintptr(raw_data(refs)))
-	assert(refsPhys % shared.PAGE_SIZE == 0)
-	assert(u64(len(refs)) <= userschedule.CPU_INFO_ADDR - userschedule.REFS_ADDR)
-	user_share_readonly(refsPhys, userschedule.REFS_ADDR, u64(len(refs)))
-}
-
-user_share_readonly :: proc(phys, logical, bytes: u64) {
-	for offset := u64(0); offset < bytes; offset += shared.PAGE_SIZE {
-		pmm.boot_map_page(
-			&kernelState.pmm,
-			kernelState.pmm.kernelPML4,
-			phys + offset,
-			logical + offset,
-			._4KB,
-			{.Present, .User, .NX},
-		)
-	}
 }

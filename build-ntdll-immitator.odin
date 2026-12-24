@@ -23,6 +23,19 @@ build_ntdll_immitator :: proc() {
 		},
 	)
 
+	helpersObjOut, _ := filepath.join({dir, "firstpe_helpers.obj"})
+	exec(
+		[]string {
+			"clang",
+			"-target",
+			"x86_64-pc-windows-gnu",
+			"-c",
+			"asm_helpers/firstpe_helpers.asm",
+			"-o",
+			helpersObjOut,
+		},
+	)
+
 	objOut, _ := filepath.join({dir, "ntdll_immitator.o"})
 	odin_build(
 		"lib/winmitator/ntdll_immitator",

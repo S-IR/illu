@@ -21,11 +21,12 @@ adam_entry :: proc "c" (
 	pciesPtr: ^pci.Device,
 	pciesLen: u64,
 	saveArea: ^userschedule.UserSaveArea,
+	infos: ^userschedule.CpuInfoPage,
 ) -> ! {
 
 	switch reason {
 	case .Start:
-		adam_start(slice.from_ptr(pciesPtr, int(pciesLen)))
+		adam_start(slice.from_ptr(pciesPtr, int(pciesLen)), infos)
 	case .Fault:
 		log.write(
 			&adamLog,
@@ -45,8 +46,11 @@ adam_entry :: proc "c" (
 }
 
 adamHeap: alloc.Heap
+cpuInfos: ^userschedule.CpuInfoPage
 
-adam_start :: proc "contextless" (pcies: []pci.Device) -> ! {
+adam_start :: proc "contextless" (pcies: []pci.Device, infos: ^userschedule.CpuInfoPage) -> ! {
+	cpuInfos = infos
+	adamHeap.infos = infos
 	adamLog.records = adamLogRecords[:]
 	log.write(&adamLog, .Debug, .None, u64(uintptr(rawptr(adam_start))))
 	context = runtime.default_context()

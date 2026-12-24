@@ -8,6 +8,12 @@ import "base:intrinsics"
 import "core:encoding/endian"
 import "core:mem"
 import "pmm"
+RING_MAGIC :: u64(0x5249_4E47_4C49_5645)
+RING_DEAD_MAGIC :: u64(0x5249_4E47_4445_4144)
+#assert(RING_MAGIC & PTE_NEVER_SET_BITS != 0 && RING_DEAD_MAGIC & PTE_NEVER_SET_BITS != 0)
+#assert(size_of(Ring) <= shared.PAGE_SIZE)
+#assert(size_of(RingSlot) == syscalls.RING_SLOT_BYTES)
+
 RingSlotState :: enum u8 {
 	Free,
 	InFlight,
@@ -21,33 +27,48 @@ RingSlot :: struct {
 }
 
 Ring :: struct {
+	magic:         u64,
 	lock:          spinlock.Spinlock,
+	memorySize:    u64,
+	pinsPerEntry:  u64,
 	sq:            syscalls.RingSq,
 	cq:            syscalls.RingCq,
 	rules:         []syscalls.ContractRule,
+	queues:        [4]syscalls.RingPin,
 	mutable:       struct {
+		users:      u64,
 		sqTail:     u64,
 		cqHead:     u64,
 		cqPhase:    u8,
 		inFlight:   u64,
 		slots:      []RingSlot,
+		pins:       []syscalls.RingPin,
 		freeTokens: []u16,
 		freeCount:  u64,
 	},
 }
 
-syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
+syscall_ring_create :: proc(
+	descPtr, tablesPtr, tablesCount: u64,
+) -> (
+	handle: int,
+	err: shared.Error,
+) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 
-	callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
-	spinlock.rw_read_lock(&caller.lock, callerGuards)
-	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
+	if tablesCount > syscalls.MAX_TABLES_PER_CALL do return 0, .InvalidSize
+	tablesBuf: [syscalls.MAX_TABLES_PER_CALL]u64 = ---
+	tables := tablesBuf[:tablesCount]
+
+	spinlock.rw_write_lock(&caller.lock)
+	defer spinlock.rw_write_unlock(&caller.lock)
 
 	rd: syscalls.RingDesc
 	if !user_copy_in_NO_LOCK(caller, mem.ptr_to_bytes(&rd), descPtr) do return 0, .InvalidAddress
+	if tablesCount > 0 && !user_copy_in_NO_LOCK(caller, tables, tablesPtr) do return 0, .InvalidAddress
 
-	if rd.sq.depth < 2 || rd.sq.depth > 1 << 16 do return 0, .InvalidRing
+	if rd.sq.depth < 2 || rd.sq.depth > syscalls.RING_DEPTH_MAX do return 0, .InvalidRing
 	if rd.cq.depth < 2 || rd.cq.depth > 1 << 16 do return 0, .InvalidRing
 	if rd.sq.entrySize == 0 || rd.sq.entrySize > syscalls.CONTRACT_ACCESS_MAX do return 0, .InvalidRing
 	if rd.cq.entrySize == 0 do return 0, .InvalidRing
@@ -63,6 +84,7 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 	cqBytes, cqOverflow := intrinsics.overflow_mul(rd.cq.depth, rd.cq.entrySize)
 	if sqOverflow || cqOverflow do return 0, .InvalidRing
 
+	queues: [4]syscalls.RingPin
 	{
 		Range :: struct {
 			phys, size: u64,
@@ -74,29 +96,117 @@ syscall_ring_create :: proc(descPtr: u64) -> (handle: int, err: shared.Error) {
 			{rd.cq.doorbell, 4},
 		}
 
-		for r in ranges {
+		for r, i in ranges {
 			if !user_range_accessible_NO_LOCK(caller, r.phys, r.size, false) do return 0, .NotOwned
 			if !user_range_accessible_NO_LOCK(caller, r.phys, r.size, true) do return 0, .NoPermission
+			start := pmm.addr_round_down_to_page(r.phys)
+			queues[i] = {start, pmm.addr_round_up_to_page(r.phys + r.size) - start}
 		}
 		for a, i in ranges do for b in ranges[i + 1:] {
 			if a.phys < b.phys + b.size && b.phys < a.phys + a.size do return 0, .InvalidRing
 		}
 	}
 
-	memory := ring_memory_from_caller(caller, rd) or_return
-	assert(u64(len(memory.slots)) == rd.sq.depth && u64(len(memory.freeTokens)) == rd.sq.depth)
-	for &token, i in memory.freeTokens do token = u16(i)
+	if rd.memory % shared.PAGE_SIZE != 0 || rd.memorySize % shared.PAGE_SIZE != 0 do return 0, .InvalidRing
+	if rd.memorySize == 0 || rd.memory >= USER_ADDR_END || rd.memorySize > USER_ADDR_END - rd.memory do return 0, .InvalidRing
+	if rd.rulesCount == 0 || rd.rulesCount > rd.memorySize / size_of(syscalls.ContractRule) do return 0, .InvalidRules
+	unpinned := syscalls.ring_layout(rd.sq.depth, rd.rulesCount, 0)
+	if unpinned.bytes > rd.memorySize do return 0, .InvalidSize
 
-	ring := memory.ring
+	if !pmm.refs_claim(&kernelState.pmm, rd.memory, rd.memorySize) do return 0, .Busy
+	defer if err != .None do pmm.refs_remove(&kernelState.pmm, rd.memory, rd.memorySize)
+	mem.zero(rawptr(uintptr(rd.memory)), int(rd.memorySize))
+
+	rulesEnd := rd.memory + rd.memorySize
+	rules := ([^]syscalls.ContractRule)(uintptr(rulesEnd - rd.rulesCount * size_of(syscalls.ContractRule)))[:rd.rulesCount]
+	if !user_copy_in_NO_LOCK(caller, rules, rd.rulesPtr) do return 0, .InvalidAddress
+	if !contract_validate(rules, true) do return 0, .InvalidRules
+	pinsPerEntry := syscalls.rules_pin_count(rules)
+	layout := syscalls.ring_layout(rd.sq.depth, rd.rulesCount, pinsPerEntry)
+	if layout.bytes > rd.memorySize do return 0, .InvalidSize
+	mem.copy(rawptr(uintptr(rd.memory + layout.rules)), raw_data(rules), len(rules) * size_of(syscalls.ContractRule))
+	mem.zero(rawptr(uintptr(rd.memory + layout.freeTokens)), int(rd.memorySize - layout.freeTokens))
+
+	if !handle_map_NO_LOCK(caller, rd.memory, tables) do return 0, .NoTablePage
+
+	ring := (^Ring)(uintptr(rd.memory))
+	ring.memorySize = rd.memorySize
+	ring.pinsPerEntry = pinsPerEntry
 	ring.sq = rd.sq
 	ring.cq = rd.cq
-	ring.rules = memory.rules
-	ring.mutable.slots = memory.slots
-	ring.mutable.freeTokens = memory.freeTokens
+	ring.queues = queues
+	ring.rules = ([^]syscalls.ContractRule)(uintptr(rd.memory + layout.rules))[:rd.rulesCount]
+	ring.mutable.slots = ([^]RingSlot)(uintptr(rd.memory + layout.slots))[:rd.sq.depth]
+	ring.mutable.pins = ([^]syscalls.RingPin)(uintptr(rd.memory + layout.pins))[:rd.sq.depth * pinsPerEntry]
+	ring.mutable.freeTokens = ([^]u16)(uintptr(rd.memory + layout.freeTokens))[:rd.sq.depth]
+	for &token, i in ring.mutable.freeTokens do token = u16(i)
 	ring.mutable.freeCount = rd.sq.depth
 	ring.mutable.cqPhase = 1
-	return memory.handle, .None
+	ring.mutable.users = 1
+	for queue in queues do pmm.refs_add(&kernelState.pmm, queue.phys, queue.bytes)
+	ring.magic = RING_MAGIC
+	return int(rd.memory), .None
 }
+
+ring_resolve_NO_LOCK :: proc(handle: int, caller: ^ProtectionDomain) -> (ring: ^Ring, err: shared.Error) {
+	addr := transmute(u64)handle
+	if !kernel_object_at_NO_LOCK(caller, addr) do return nil, .InvalidHandle
+	ring = (^Ring)(uintptr(addr))
+	if intrinsics.atomic_load(&ring.magic) != RING_MAGIC do return nil, .InvalidHandle
+	return ring, .None
+}
+
+region_is_ring_NO_LOCK :: proc(domain: ^ProtectionDomain, r: syscalls.MemRegion) -> bool {
+	if r.phys != r.logical || r.size != shared.PAGE_SIZE || r.pageSize != ._4KB do return false
+	if !kernel_object_at_NO_LOCK(domain, r.phys) do return false
+	magic := intrinsics.atomic_load(&(^Ring)(uintptr(r.phys)).magic)
+	return magic == RING_MAGIC || magic == RING_DEAD_MAGIC
+}
+
+ring_free_NO_LOCK :: proc(ring: ^Ring) {
+	assert(ring.magic == RING_MAGIC)
+	assert(ring.mutable.inFlight == 0)
+	assert(ring.mutable.freeCount == ring.sq.depth)
+	intrinsics.atomic_store(&ring.magic, RING_DEAD_MAGIC)
+	for queue in ring.queues do pmm.refs_remove(&kernelState.pmm, queue.phys, queue.bytes)
+	pmm.refs_remove(&kernelState.pmm, u64(uintptr(ring)), ring.memorySize)
+}
+
+ring_orphan :: proc(ring: ^Ring, pd: ^ProtectionDomain) {
+	spinlock.lock(&ring.lock)
+	defer spinlock.unlock(&ring.lock)
+	if ring.magic != RING_MAGIC do return
+
+	for &slot, token in ring.mutable.slots {
+		if slot.owner != pd do continue
+		switch slot.state {
+		case .Done:
+			ring_slot_free_NO_LOCK(ring, u16(token))
+		case .InFlight:
+			slot.owner = nil
+		case .Free:
+			unreachable()
+		}
+	}
+	assert(ring.mutable.users > 0)
+	ring.mutable.users -= 1
+	if ring.mutable.users > 0 do return
+	ring_cq_drain_NO_LOCK(ring)
+	if ring.mutable.inFlight == 0 do ring_free_NO_LOCK(ring)
+}
+
+ring_domain_orphan :: proc(pd: ^ProtectionDomain) {
+	assert(pd != nil)
+	at: u64
+	for {
+		logical, leaf := pmm.leaf_next(pd.pml4, at) or_break
+		at = logical + leaf.bytes
+		if .User in leaf.flags || leaf.bytes != shared.PAGE_SIZE do continue
+		r := identity_region(logical, logical + shared.PAGE_SIZE, KERNEL_DATA_FLAGS)
+		if region_is_ring_NO_LOCK(pd, r) do ring_orphan((^Ring)(uintptr(logical)), pd)
+	}
+}
+
 field_fits :: proc(offset, width, size: u64) -> bool {
 	return size >= width && offset <= size - width
 }
@@ -112,11 +222,10 @@ syscall_ring_submit :: proc(
 
 	if n == 0 do return 0, .InvalidSize
 
-	callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
-	spinlock.rw_read_lock(&caller.lock, callerGuards)
-	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
+	spinlock.rw_read_lock(&caller.lock)
+	defer spinlock.rw_read_unlock(&caller.lock)
 
-	ring, cap := ring_resolve_NO_LOCK(handle, caller) or_return
+	ring := ring_resolve_NO_LOCK(handle, caller) or_return
 	if n > ring.sq.depth do return 0, .InvalidSize
 
 	total, overflow := intrinsics.overflow_mul(n, ring.sq.entrySize)
@@ -124,22 +233,13 @@ syscall_ring_submit :: proc(
 	if overflow || wrap do return 0, .InvalidAddress
 	if !user_range_accessible_NO_LOCK(caller, tokensOutPtr, n * size_of(u16), true) do return 0, .InvalidAddress
 
-	ringGuards := [][]byte {
-		mem.ptr_to_bytes(&ring.mutable),
-		mem.slice_to_bytes(ring.mutable.slots),
-		mem.slice_to_bytes(ring.mutable.freeTokens),
-	}
-	spinlock.lock(&ring.lock, ringGuards)
-	defer spinlock.unlock(&ring.lock, ringGuards)
-
-	owned: u64
-	for slot in ring.mutable.slots do if slot.owner == caller do owned += 1
+	spinlock.lock(&ring.lock)
+	defer spinlock.unlock(&ring.lock)
+	if ring.magic != RING_MAGIC do return 0, .InvalidHandle
 
 	entryErr: shared.Error
 	for i in 0 ..< n {
-		if ring.mutable.inFlight == ring.sq.depth - 1 ||
-		   ring.mutable.freeCount == 0 ||
-		   owned >= cap {
+		if ring.mutable.inFlight == ring.sq.depth - 1 || ring.mutable.freeCount == 0 {
 			entryErr = .RingFull; break
 		}
 		slotBuf: [syscalls.CONTRACT_ACCESS_MAX]byte
@@ -149,11 +249,14 @@ syscall_ring_submit :: proc(
 		}
 		token := ring.mutable.freeTokens[ring.mutable.freeCount - 1]
 
-		ok := contract_run_NO_LOCK(ring.rules, slot, 0, caller)
+		pins := ring.mutable.pins[u64(token) * ring.pinsPerEntry:][:ring.pinsPerEntry]
+		ok := contract_run_NO_LOCK(ring.rules, slot, 0, caller, pins)
 		if !ok {
+			for &pin in pins do pin = {}
 			entryErr = .Denied; break
 		}
 
+		for pin in pins do if pin.bytes > 0 do pmm.refs_add(&kernelState.pmm, pin.phys, pin.bytes)
 		ring.mutable.freeCount -= 1
 		assert(ring.mutable.slots[token].state == .Free)
 		assert(ring.mutable.slots[token].owner == nil)
@@ -171,14 +274,12 @@ syscall_ring_submit :: proc(
 		ok = user_copy_out_NO_LOCK(caller, tokensOutPtr + i * size_of(u16), tokenOut[:])
 		assert(ok)
 
-
 		ring.mutable.slots[token] = {
 			owner = caller,
 			state = .InFlight,
 		}
 		ring.mutable.inFlight += 1
 		ring.mutable.sqTail = (tail + 1) % ring.sq.depth
-		owned += 1
 		accepted += 1
 	}
 	ring_assert_counters_NO_LOCK(ring)
@@ -203,22 +304,17 @@ syscall_ring_reap :: proc(
 
 	if n == 0 do return 0, .InvalidSize
 
-	callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
-	spinlock.rw_read_lock(&caller.lock, callerGuards)
-	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
+	spinlock.rw_read_lock(&caller.lock)
+	defer spinlock.rw_read_unlock(&caller.lock)
 
-	ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
+	ring := ring_resolve_NO_LOCK(handle, caller) or_return
 	if n > ring.sq.depth do return 0, .InvalidSize
 	if !user_range_accessible_NO_LOCK(caller, tokensPtr, n * size_of(u16), false) do return 0, .InvalidAddress
 	if !user_range_accessible_NO_LOCK(caller, outPtr, n * size_of(syscalls.RingReapEntry), true) do return 0, .InvalidAddress
 
-	ringGuards := [][]byte {
-		mem.ptr_to_bytes(&ring.mutable),
-		mem.slice_to_bytes(ring.mutable.slots),
-		mem.slice_to_bytes(ring.mutable.freeTokens),
-	}
-	spinlock.lock(&ring.lock, ringGuards)
-	defer spinlock.unlock(&ring.lock, ringGuards)
+	spinlock.lock(&ring.lock)
+	defer spinlock.unlock(&ring.lock)
+	if ring.magic != RING_MAGIC do return 0, .InvalidHandle
 
 	ring_cq_drain_NO_LOCK(ring)
 
@@ -268,17 +364,12 @@ syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
 	assert(caller != nil)
 	waitAddr, waitOld: u64
 	{
-		callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
-		spinlock.rw_read_lock(&caller.lock, callerGuards)
-		defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
-		ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
-		ringGuards := [][]byte {
-			mem.ptr_to_bytes(&ring.mutable),
-			mem.slice_to_bytes(ring.mutable.slots),
-			mem.slice_to_bytes(ring.mutable.freeTokens),
-		}
-		spinlock.lock(&ring.lock, ringGuards)
-		defer spinlock.unlock(&ring.lock, ringGuards)
+		spinlock.rw_read_lock(&caller.lock)
+		defer spinlock.rw_read_unlock(&caller.lock)
+		ring := ring_resolve_NO_LOCK(handle, caller) or_return
+		spinlock.lock(&ring.lock)
+		defer spinlock.unlock(&ring.lock)
+		if ring.magic != RING_MAGIC do return .InvalidHandle
 		waitAddr, waitOld = ring_cq_drain_NO_LOCK(ring)
 
 		for slot in ring.mutable.slots {
@@ -293,31 +384,32 @@ syscall_ring_wait :: proc(handle: int, deadline: u64) -> (err: shared.Error) {
 	return grant_sleep(cpu, {addr = waitAddr, oldValue = waitOld, deadline = deadline})
 }
 
-
 syscall_ring_destroy :: proc(handle: int) -> (err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
 
-	callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
-	spinlock.rw_read_lock(&caller.lock, callerGuards)
-	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
+	ring: ^Ring
+	tlbGen: u64
+	{
+		spinlock.rw_write_lock(&caller.lock)
+		defer spinlock.rw_write_unlock(&caller.lock)
 
-	ring, _ := ring_resolve_NO_LOCK(handle, caller) or_return
-	ringGuards := [][]byte {
-		mem.ptr_to_bytes(&ring.mutable),
-		mem.slice_to_bytes(ring.mutable.slots),
-		mem.slice_to_bytes(ring.mutable.freeTokens),
+		ring = ring_resolve_NO_LOCK(handle, caller) or_return
+		spinlock.lock(&ring.lock)
+		defer spinlock.unlock(&ring.lock)
+		if ring.magic != RING_MAGIC do return .InvalidHandle
+		ring_cq_drain_NO_LOCK(ring)
+
+		if ring.mutable.inFlight > 0 do return .Busy
+
+		for slot, token in ring.mutable.slots {
+			if slot.state == .Done do ring_slot_free_NO_LOCK(ring, u16(token))
+		}
+		ring_free_NO_LOCK(ring)
+		tlbGen = handle_unmap_NO_LOCK(caller, u64(uintptr(ring)))
 	}
-	spinlock.lock(&ring.lock, ringGuards)
-	defer spinlock.unlock(&ring.lock, ringGuards)
-	ring_cq_drain_NO_LOCK(ring)
-
-	if ring.mutable.inFlight > 0 do return .Busy
-
-	for slot, token in ring.mutable.slots {
-		if slot.state == .Done do ring_slot_free_NO_LOCK(ring, u16(token))
-	}
-	assert(ring.mutable.freeCount == ring.sq.depth)
+	tlb_shootdown(caller, tlbGen)
+	pmm.refs_remove(&kernelState.pmm, u64(uintptr(ring)), shared.PAGE_SIZE)
 	return .None
 }
 
@@ -343,6 +435,10 @@ ring_cq_drain_NO_LOCK :: proc(ring: ^Ring) -> (waitAddr, waitOld: u64) {
 		if u64(token) < ring.sq.depth && ring.mutable.slots[token].state == .InFlight {
 			assert(ring.mutable.inFlight > 0)
 			ring.mutable.inFlight -= 1
+			for &pin in ring.mutable.pins[u64(token) * ring.pinsPerEntry:][:ring.pinsPerEntry] {
+				if pin.bytes > 0 do pmm.refs_remove(&kernelState.pmm, pin.phys, pin.bytes)
+				pin = {}
+			}
 			if ring.mutable.slots[token].owner == nil {
 				ring_slot_free_NO_LOCK(ring, token)
 			} else {

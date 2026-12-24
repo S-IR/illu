@@ -66,7 +66,7 @@ region_grantable_NO_LOCK :: proc "contextless" (
 	return true
 }
 
-USER_ADDR_END :: userschedule.SHARED_REGION_BASE
+USER_ADDR_END :: pmm.ADDRESSABLE_END
 
 page_size_usable :: proc "contextless" (size: lmem.PageSize) -> bool {
 	switch size {
@@ -98,6 +98,14 @@ ranges_overlap :: proc "contextless" (aPhys, aSize, bPhys, bSize: u64) -> bool {
 	return aPhys < bPhys + bSize && bPhys < aPhys + aSize
 }
 
+region_overlaps_kernel :: proc(r: syscalls.MemRegion) -> bool {
+	for i := 0;; i += 1 {
+		kernelRegion := kernel_region_at(i) or_break
+		if ranges_overlap(r.logical, r.size, kernelRegion.logical, kernelRegion.size) do return true
+	}
+	return false
+}
+
 region_mappable :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool {
 	pageBytes := lmem.page_bytes(r.pageSize)
 	for offset := u64(0); offset < r.size; offset += pageBytes {
@@ -106,9 +114,15 @@ region_mappable :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> bool
 	return true
 }
 
-region_tables_needed :: proc "contextless" (pml4: u64, r: syscalls.MemRegion) -> (needed: u64) {
+region_tables_needed :: proc "contextless" (
+	pml4: u64,
+	r: syscalls.MemRegion,
+	previousPage := pmm.NO_PREVIOUS_PAGE,
+) -> (
+	needed: u64,
+) {
 	pageBytes := lmem.page_bytes(r.pageSize)
-	previous := pmm.NO_PREVIOUS_PAGE
+	previous := previousPage
 	for logical := r.logical; logical < r.logical + r.size; logical += pageBytes {
 		needed += pmm.page_tables_needed(pml4, logical, previous, r.pageSize)
 		previous = logical
@@ -141,7 +155,7 @@ regions_release :: proc(regions: []syscalls.MemRegion) {
 tables_usable :: proc "contextless" (pml4: u64, regions: []syscalls.MemRegion, tables: []u64) -> bool {
 	for table in tables {
 		if table % shared.PAGE_SIZE != 0 || table >= USER_ADDR_END do return false
-		if !pmm.slot_available(pml4, table, ._4KB) do return false
+		if pml4 != 0 && !pmm.slot_available(pml4, table, ._4KB) do return false
 		for r in regions do if ranges_overlap(r.logical, r.size, table, shared.PAGE_SIZE) do return false
 	}
 	return true
@@ -169,6 +183,35 @@ tables_claim :: proc(tables: []u64) -> bool {
 
 tables_release :: proc(tables: []u64) {
 	for table in tables do pmm.refs_remove(&kernelState.pmm, table, shared.PAGE_SIZE)
+}
+
+handle_map_NO_LOCK :: proc(caller: ^ProtectionDomain, page: u64, tables: []u64) -> bool {
+	r := [1]syscalls.MemRegion{identity_region(page, page + shared.PAGE_SIZE, KERNEL_DATA_FLAGS)}
+	if !region_mappable(caller.pml4, r[0]) do return false
+	if !tables_usable(caller.pml4, r[:], tables) do return false
+	if !tables_enough(caller.pml4, region_tables_needed(caller.pml4, r[0]), tables) do return false
+	if !tables_claim(tables) do return false
+	unused := tables
+	err := region_map(caller.pml4, r[0], &unused)
+	assert(err == .None)
+	tables_map_own(caller.pml4, tables, &unused)
+	tables_release(unused)
+	return true
+}
+
+handle_unmap_NO_LOCK :: proc(caller: ^ProtectionDomain, page: u64) -> (tlbGen: u64) {
+	unmapped := pmm.unmap_page(caller.pml4, page, ._4KB)
+	assert(unmapped)
+	tlbGen = intrinsics.atomic_add(&kernelState.tlbGenCounter, 1) + 1
+	intrinsics.atomic_store(&caller.tlbGen, tlbGen)
+	return tlbGen
+}
+
+kernel_object_at_NO_LOCK :: proc(domain: ^ProtectionDomain, addr: u64) -> bool {
+	if addr >= USER_ADDR_END || addr % shared.PAGE_SIZE != 0 do return false
+	leaf, found := pmm.leaf_find(domain.pml4, addr)
+	if !found || .User in leaf.flags || leaf.bytes != shared.PAGE_SIZE || leaf.phys != addr do return false
+	return !kernel_memory_contains(addr)
 }
 
 tables_map_own :: proc(pml4: u64, tables: []u64, unused: ^[]u64) {

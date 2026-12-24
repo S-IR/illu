@@ -9,7 +9,6 @@ import "../print"
 import "core:mem"
 
 KERNEL_HALF_FIRST_PML4_INDEX :: 256
-SHARED_PML4_INDEX :: KERNEL_HALF_FIRST_PML4_INDEX - 1
 
 PT_SHIFT_PML4 :: u64(39)
 PT_SHIFT_PDPT :: u64(30)
@@ -106,13 +105,6 @@ map_kernel_image :: proc(p: ^PMM, dstPML4: u64) {
 			boot_map_page(p, dstPML4, page, page, ._4KB, flags)
 		}
 	}
-}
-
-pml4_share_infos :: proc "contextless" (p: ^PMM, dstPML4: u64) {
-	src := ([^]u64)(uintptr(p.kernelPML4))
-	dst := ([^]u64)(uintptr(dstPML4))
-	assert_contextless(.Present in transmute(lmem.PageFlags)src[SHARED_PML4_INDEX])
-	dst[SHARED_PML4_INDEX] = src[SHARED_PML4_INDEX]
 }
 
 leaf_shift :: #force_inline proc "contextless" (size: lmem.PageSize) -> u64 {

@@ -1,6 +1,7 @@
 package alloc
 import "../shared"
 import "../spinlock"
+import "../userschedule"
 import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
@@ -20,6 +21,7 @@ Heap :: struct {
 	freeList:   ^HeapBlock,
 	lock:       spinlock.Spinlock,
 	claimedEnd: u64,
+	infos:      ^userschedule.CpuInfoPage,
 }
 
 heap_allocator :: proc(heap: ^Heap) -> runtime.Allocator {
@@ -75,9 +77,10 @@ insert_free_block :: proc(heap: ^Heap, block: ^HeapBlock) {
 	heap.freeList = block
 }
 heap_pages_claim :: proc(heap: ^Heap, count: u64) -> (addr: u64) {
+	assert(heap.infos != nil)
 	claimedEnd := intrinsics.atomic_load(&heap.claimedEnd)
 	near := claimedEnd if claimedEnd != 0 else u64(uintptr(heap))
-	phys, err := pages_claim(count, {.Present, .Write}, near)
+	phys, err := pages_claim(heap.infos, count, {.Present, .Write}, near)
 	if err != .None do return 0
 	intrinsics.atomic_store(&heap.claimedEnd, phys + count * shared.PAGE_SIZE)
 	return phys
@@ -219,9 +222,8 @@ small_alloc :: proc(heap: ^Heap, size: int, alignment: int, zeroed: bool) -> (ra
 	}
 
 	requested := align_up(u64(size), u64(BLOCK_HEADER_SIZE))
-	heapGuards := [][]byte{mem.ptr_to_bytes(&heap.freeList)}
-	spinlock.lock(&heap.lock, heapGuards)
-	defer spinlock.unlock(&heap.lock, heapGuards)
+	spinlock.lock(&heap.lock)
+	defer spinlock.unlock(&heap.lock)
 
 	block := find_free_block(heap, requested)
 	if block == nil {
@@ -258,9 +260,8 @@ large_alloc :: proc(heap: ^Heap, size: int, zeroed: bool) -> (rawptr, runtime.Al
 }
 
 small_resize_in_place :: proc(heap: ^Heap, old: rawptr, size: u64) -> bool {
-	heapGuards := [][]byte{mem.ptr_to_bytes(&heap.freeList)}
-	spinlock.lock(&heap.lock, heapGuards)
-	defer spinlock.unlock(&heap.lock, heapGuards)
+	spinlock.lock(&heap.lock)
+	defer spinlock.unlock(&heap.lock)
 
 	block := block_from_payload(old)
 	assert(block.magic == HEAP_MAGIC, "heap: invalid small allocation pointer")
@@ -312,9 +313,8 @@ heap_free :: proc(heap: ^Heap, p: rawptr, oldSize: int) {
 
 	switch block.magic {
 	case HEAP_MAGIC:
-		heapGuards := [][]byte{mem.ptr_to_bytes(&heap.freeList)}
-		spinlock.lock(&heap.lock, heapGuards)
-		defer spinlock.unlock(&heap.lock, heapGuards)
+		spinlock.lock(&heap.lock)
+		defer spinlock.unlock(&heap.lock)
 		free_small_block(heap, block)
 	case HEAP_FREE_MAGIC:
 		assert(false, "heap: double free")

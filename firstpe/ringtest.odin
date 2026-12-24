@@ -13,15 +13,14 @@ RingTestParams :: struct {
 	nsid, lbaSize:                                    u32,
 	allowedLba, deniedLba:                            u64,
 	ownBuf, foreignBuf:                               u64,
-	authority, cq:                                    u64,
-	capAccepted:                                      u64,
+	cq:                                               u64,
 	writeErr, readErr, deniedReadErr, deniedWriteErr: shared.Error,
-	foreignErr, capErr, capFullErr, otherErr:         shared.Error,
-	authWriteErr, authReadErr, cqWriteErr, cqReadErr: shared.Error,
+	foreignErr, otherErr:                             shared.Error,
+	cqWriteErr, cqReadErr:                            shared.Error,
 	writeStatus, readStatus:                          u16,
-	readMatch, authMatch:                             bool,
+	readMatch:                                        bool,
 }
-#assert(size_of(RingTestParams) == 200)
+#assert(size_of(RingTestParams) == 152)
 
 @(export)
 ringTestParams: RingTestParams
@@ -85,30 +84,9 @@ ring_test_client :: proc "contextless" (p: ^RingTestParams) {
 	_, p.deniedWriteErr = ring_test_io(p, .Write, p.deniedLba, p.ownBuf)
 	_, p.foreignErr = ring_test_io(p, .Read, p.allowedLba, p.foreignBuf)
 
-	cmds := [2]nvme.Command {
-		ring_test_cmd(p, .Read, p.allowedLba, p.ownBuf),
-		ring_test_cmd(p, .Read, p.allowedLba, p.ownBuf),
-	}
-	tokens: [2]u16
-	fullTokens: [1]u16
-	p.capAccepted, p.capErr = syscalls.syscall_ring_submit_userspace(p.handle, cmds[:], tokens[:])
-	fullAccepted: u64
-	fullAccepted, p.capFullErr = syscalls.syscall_ring_submit_userspace(
-		p.handle,
-		cmds[:1],
-		fullTokens[:],
-	)
-	for t in tokens[:min(p.capAccepted, len(tokens))] do ring_test_wait(p.handle, t)
-	if fullAccepted > 0 do ring_test_wait(p.handle, fullTokens[0])
-
+	cmds := [1]nvme.Command{ring_test_cmd(p, .Read, p.allowedLba, p.ownBuf)}
 	otherTokens: [1]u16
-	_, p.otherErr = syscalls.syscall_ring_submit_userspace(p.otherHandle, cmds[:1], otherTokens[:])
-
-	authByte := [1]byte{0xA5}
-	p.authWriteErr = syscalls.syscall_contract_memory_access_userspace(p.authority, authByte[:], .Write)
-	authByte[0] = 0
-	p.authReadErr = syscalls.syscall_contract_memory_access_userspace(p.authority, authByte[:], .Read)
-	p.authMatch = authByte[0] == 0xA5
+	_, p.otherErr = syscalls.syscall_ring_submit_userspace(p.otherHandle, cmds[:], otherTokens[:])
 
 	cqWord: [8]byte
 	p.cqReadErr = syscalls.syscall_contract_memory_access_userspace(p.cq, cqWord[:], .Read)

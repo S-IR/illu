@@ -10,6 +10,7 @@ WIN64_SHADOW_SPACE :: u64(32)
 RETURN_ADDRESS_SIZE :: u64(8)
 #assert((WIN64_SHADOW_SPACE + RETURN_ADDRESS_SIZE) % 16 == 8)
 pe_load_into_memory :: proc(
+	infos: ^userschedule.CpuInfoPage,
 	image: ^PeImage,
 	sections: []PeSection,
 	data: []byte,
@@ -21,7 +22,7 @@ pe_load_into_memory :: proc(
 	if !alignOk do return 0, false
 	imagePages := imageBytes / shared.PAGE_SIZE
 
-	base, claimErr := alloc.pages_claim(imagePages, {.Present, .Write}, u64(uintptr(raw_data(data))))
+	base, claimErr := alloc.pages_claim(infos, imagePages, {.Present, .Write}, u64(uintptr(raw_data(data))))
 	if claimErr != .None do return 0, false
 	defer if !ok {
 		releaseErr := alloc.pages_release(base, imagePages)
@@ -75,6 +76,7 @@ PeRunError :: enum {
 }
 
 pe_run :: proc(
+	infos: ^userschedule.CpuInfoPage,
 	registry: ^Registry,
 	bc: ^Bytecode,
 	entryRva: u32,
@@ -87,9 +89,7 @@ pe_run :: proc(
 	if entryRva == 0 do return handle, .NoEntryPoint
 
 	createErr: shared.Error
-	handle, createErr = syscalls.syscall_prot_domain_create_userspace(
-		bc.image.regions[:],
-	)
+	handle, createErr = alloc.domain_create(infos, bc.image.regions[:], bc.base)
 	if createErr != .None do return -1, .DomainCreateFailed
 	defer if err != .None do syscalls.syscall_prot_domain_destroy_userspace(handle)
 
@@ -109,7 +109,7 @@ pe_run :: proc(
 	TEB_PAGES :: 1
 	SAVE_AREA_PAGES :: 1
 	THREAD_PAGES :: GUARD_PAGES + PE_STACK_SIZE / shared.PAGE_SIZE + TEB_PAGES + SAVE_AREA_PAGES
-	guardAddr, claimErr := alloc.pages_claim(THREAD_PAGES, {.Present, .Write, .NX}, bc.base)
+	guardAddr, claimErr := alloc.pages_claim(infos, THREAD_PAGES, {.Present, .Write, .NX}, bc.base)
 	if claimErr != .None do return handle, .StackAllocFailed
 	append(&parentCopies, ParentCopy{guardAddr, THREAD_PAGES})
 
@@ -120,6 +120,7 @@ pe_run :: proc(
 	(^u64)(rawptr(uintptr(tebLogical + 0x30)))^ = tebLogical
 	(^u64)(rawptr(uintptr(tebLogical + 0x60)))^ = pebLogical
 	(^u64)(rawptr(uintptr(pebLogical + 0x10)))^ = bc.base
+	(^u64)(rawptr(uintptr(pebLogical + userschedule.PEB_SHARED_MEMORY_OFFSET)))^ = u64(uintptr(infos))
 	saveAreaAddr := tebLogical + TEB_PAGES * shared.PAGE_SIZE
 	memRegions := [?]syscalls.MemRegion {
 		{
@@ -144,7 +145,7 @@ pe_run :: proc(
 			flags = {.Present, .User, .Write, .NX},
 		},
 	}
-	editErr := alloc.domain_edit(handle, memRegions[:], .Add, bc.base)
+	editErr := alloc.domain_edit(infos, handle, memRegions[:], .Add, bc.base)
 	if editErr != .None do return handle, .StackGrantFailed
 
 
@@ -166,7 +167,7 @@ pe_run :: proc(
 				continue
 			}
 			pages := region.size / shared.PAGE_SIZE
-			copyPhys, copyErr := alloc.pages_claim(pages, region.flags, region.phys)
+			copyPhys, copyErr := alloc.pages_claim(infos, pages, region.flags, region.phys)
 			if copyErr != .None do return handle, .ImportGrantFailed
 			append(&parentCopies, ParentCopy{copyPhys, pages})
 			mem.copy(rawptr(uintptr(copyPhys)), rawptr(uintptr(region.logical)), int(region.size))
@@ -175,7 +176,7 @@ pe_run :: proc(
 			grantRegion.phys = copyPhys
 			append(&grantRegions, grantRegion)
 		}
-		importEditErr := alloc.domain_edit(handle, grantRegions[:], .Add, bc.base)
+		importEditErr := alloc.domain_edit(infos, handle, grantRegions[:], .Add, bc.base)
 		if importEditErr != .None do return handle, .ImportGrantFailed
 
 

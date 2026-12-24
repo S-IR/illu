@@ -21,9 +21,9 @@ syscall_return_noncanonical :: proc "c" () -> ! {
 
 syscall_touches_foreign_memory :: proc "contextless" (nr: syscalls.Syscall) -> bool {
 	#partial switch nr {
-	case .RingSubmit, .RingReap, .RingWait, .RingDestroy, .ContractMemoryAccess:
+	case .RingCreate, .RingSubmit, .RingReap, .RingWait, .RingDestroy, .ContractMemoryAccess:
 		return true
-	case .ProtDomainCreate, .ProtDomainEdit, .ProtDomainDestroy, .GrantSpawn:
+	case .ProtDomainCreate, .ProtDomainEdit, .ProtDomainDestroy, .GrantSpawn, .GrantEdit:
 		return true
 	}
 	return false
@@ -43,7 +43,7 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 
 	switch syscalls.Syscall(nr) {
 	case .ProtDomainCreate:
-		handle, err := syscall_prot_domain_create(a1, a2)
+		handle, err := syscall_prot_domain_create(a1, a2, a3, a4)
 		return u64(err), transmute(u64)handle
 	case .ProtDomainEdit:
 		return u64(syscall_prot_domain_edit(transmute(int)a1, a2, a3, a4, a5, a6)), 0
@@ -58,13 +58,11 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 	case .WaitOn:
 		return u64(syscall_wait_on(a1, a2, a3)), 0
 
-	case .ContractCreate:
-		return u64(syscall_contract_create(transmute(int)a1, a2, a3, a4)), 0
 	case .ContractMemoryAccess:
 		return u64(syscall_contract_memory_access(a1, a2, a3, a4)), 0
 
 	case .RingCreate:
-		handle, err := syscall_ring_create(a1)
+		handle, err := syscall_ring_create(a1, a2, a3)
 		return u64(err), transmute(u64)handle
 	case .RingSubmit:
 		accepted, err := syscall_ring_submit(transmute(int)a1, a2, a3, a4)
@@ -79,15 +77,14 @@ syscall_dispatch :: proc "sysv" (nr, a1, a2, a3, a4, a5, a6: u64) -> (err: u64, 
 
 	case .DebugPrint:
 		domain := cpu.currentGrant.domain
-		domainGuards := [][]byte{mem.ptr_to_bytes(domain)}
-		spinlock.rw_read_lock(&domain.lock, domainGuards)
-		defer spinlock.rw_read_unlock(&domain.lock, domainGuards)
+		spinlock.rw_read_lock(&domain.lock)
+		defer spinlock.rw_read_unlock(&domain.lock)
 		labelLen := min(a2, syscalls.DEBUG_PRINT_MAX)
 		if !user_range_accessible_NO_LOCK(domain, a1, labelLen, false) do return max(u64), max(u64)
 
 		label := string(([^]byte)(uintptr(a1))[:labelLen])
-		spinlock.lock(&kernelState.serialPrintLock, nil)
-		defer spinlock.unlock(&kernelState.serialPrintLock, nil)
+		spinlock.lock(&kernelState.serialPrintLock)
+		defer spinlock.unlock(&kernelState.serialPrintLock)
 		print.serial_write("dbg: ")
 		print.serial_write(label)
 		print.serial_write(" ")

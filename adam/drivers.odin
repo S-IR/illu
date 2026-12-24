@@ -41,7 +41,7 @@ adam_dispatch_pci_device :: proc(
 
 			nvmeDisk: diskhelpers.NvmeDisk
 			blockCount: u64
-			nvmeDisk.dev, blockCount = nvme.init(device) or_return
+			nvmeDisk.dev, blockCount = nvme.init(cpuInfos, device) or_return
 			defer if result != .Initialized {
 				cleanupErr := nvme_rings_destroy(&nvmeDisk.dev, &nvmeDisk.rings)
 				if cleanupErr == .None && nvmeDisk.queue.sq != nil {
@@ -53,9 +53,7 @@ adam_dispatch_pci_device :: proc(
 			}
 
 			table, capOffset := pci.msix_table(device) or_return
-			cpus := userschedule.cpu_infos(
-				(^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR)),
-			)
+			cpus := userschedule.cpu_infos(cpuInfos)
 			apicId := cpus[syscalls.cpu_current_index()].apicId
 			assert(apicId <= 255)
 			row := &table[NVME_MSIX_ROW]
@@ -86,9 +84,8 @@ adam_dispatch_pci_device :: proc(
 			nvmeDisk.rings = nvme_rings_create(&nvmeDisk.dev, blockCount) or_return
 			disk: diskhelpers.Disk
 			{
-				addrGuards := [][]byte{mem.ptr_to_bytes(&gs.nextMadeUpAddr)}
-				spinlock.lock(&gs.nextMadeUpAddr.lock, addrGuards)
-				defer spinlock.unlock(&gs.nextMadeUpAddr.lock, addrGuards)
+				spinlock.lock(&gs.nextMadeUpAddr.lock)
+				defer spinlock.unlock(&gs.nextMadeUpAddr.lock)
 				used: int
 				disk, used = diskhelpers.disk_new(
 					nvmeDisk,
@@ -101,9 +98,8 @@ adam_dispatch_pci_device :: proc(
 				gs.nextMadeUpAddr.v += u64(used)
 			}
 			{
-				diskGuards := [][]byte{mem.ptr_to_bytes(&disks), mem.slice_to_bytes(disks.v[:])}
-				spinlock.lock(&disks.lock, diskGuards)
-				defer spinlock.unlock(&disks.lock, diskGuards)
+				spinlock.lock(&disks.lock)
+				defer spinlock.unlock(&disks.lock)
 				if _, err := append(&disks.v, disk); err != nil do return .Failed, .OutOfMemory
 			}
 

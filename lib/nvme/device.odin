@@ -1,9 +1,11 @@
 package nvme
 import ah "../../asm_helpers"
 import "../shared"
+import "../userschedule"
 import "base:intrinsics"
 import "core:container/bit_array"
 Device :: struct {
+	infos:       ^userschedule.CpuInfoPage,
 	regs:        Controller,
 	cap:         CAP,
 	admin:       AdminQueue,
@@ -130,7 +132,7 @@ admin_execute_command :: proc(n: ^Device, cmd: Command) -> (result: u32, err: sh
 
 device_destroy :: proc(device: ^Device) -> shared.Error {
 	for qid in 1 ..= int(device.queueCount) do assert(!bit_array.get(&device.usedQids, qid))
-	controller_disable(device.regs, device.cap) or_return
+	controller_disable(device.infos, device.regs, device.cap) or_return
 	delete(device.adminPages)
 	bit_array.destroy(&device.usedQids)
 	device^ = {}

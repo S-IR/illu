@@ -47,7 +47,7 @@ run_layout :: proc(cpuCount: int) -> (rl: RunLayout) {
 	rl.pcidSeenGensOffset = off
 	off += cpuCount * int(PCID_MAX) * size_of(u64)
 
-	off = mem.align_forward_int(off, shared.PAGE_SIZE)
+	off = mem.align_forward_int(off, 2 * mem.Megabyte)
 	rl.cpuInfosOffset = off
 	off += mem.align_forward_int(cpu_infos_bytes(cpuCount), shared.PAGE_SIZE)
 

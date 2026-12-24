@@ -16,7 +16,7 @@ If you are not certain about something that you want to do or something that you
 
 # CODE STANDARDS
 
-- data oriented code predominantly
+- data oriented code
 - simple code
 - remove dead code
 - use pure fns unless you can't. libs hold no globals; fns return results instead of editing global state. global state lives only in the program that owns it (e.g. adam)
@@ -36,10 +36,8 @@ If you are not certain about something that you want to do or something that you
   YOU PRESENT STEP BY STEP INSTRUCTIONS ON WHAT TO DO. SMALL BITE SIZED INSTRUCTIONS WITH PSEUDOCODE . YOU WILL BY DEFAULT GET ME TO UNDERSTAND THE PROBLEM AND WRITE THE CODE BY HAND AND ONLY PRINT CODE IF I ASK
   THE RULES AND THE NOTES THAT I WROTE HERE ARE EXTREMELY IMPORTANT DO NOT DARE TO IGNORE THEM
   STOP TELLING ME ABOUT UNUSED IMPORTS AS IF THEY ARE BUGS THEY DO NOT MATTER THEY GET COMPILED AWAY
-  (user 2026-11-01). Recommend the best long-term design.
 - Default: step-by-step pseudocode, user writes code. Write files only when explicitly asked. No comments in code.
-- Keep answers SHORT (user begs). Explain with concrete trace tables.
-- Check plan lines against the design's purpose before building on them.
+- no pointless middle functions
 
 Never recommend least-work-now options that cost perf or break design long term
 THIS CONTEXT IN THIS FILE IS RELALY IMPORTANT ALWAYS FOLLOW IT TO THE TEETH

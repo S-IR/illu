@@ -7,6 +7,7 @@ import "../lib/syscalls"
 import "../lib/userschedule"
 import "base:intrinsics"
 import "core:mem"
+import "core:slice"
 import "pmm"
 import "print"
 PROTDOMAIN_MAGIC :: u64(0x5052_4F54_444F_4D21)
@@ -31,6 +32,7 @@ identity_region :: proc "contextless" (
 }
 
 KERNEL_DATA_FLAGS :: lmem.PageFlags{.Present, .Write, .NX}
+SHARED_INFO_FLAGS :: lmem.PageFlags{.Present, .User, .NX}
 kernel_region_at :: proc(index: int) -> (r: syscalls.MemRegion, ok: bool) {
 	index := index
 	p := &kernelState.pmm
@@ -40,8 +42,10 @@ kernel_region_at :: proc(index: int) -> (r: syscalls.MemRegion, ok: bool) {
 		return identity_region(start, end, pmm.segment_flags(seg)), true
 	}
 	index -= len(p.kernelImg.segments)
-	if index == 0 do return identity_region(p.runPhys, p.runPhys + p.runBytes, KERNEL_DATA_FLAGS, ._2MB), true
-	index -= 1
+	infosPhys := u64(uintptr(kernelState.cpuInfos))
+	if index == 0 do return identity_region(p.runPhys, infosPhys, KERNEL_DATA_FLAGS, ._2MB), true
+	if index == 1 do return identity_region(infosPhys, p.runPhys + p.runBytes, SHARED_INFO_FLAGS, ._2MB), true
+	index -= 2
 	if index >= 2 * len(kernelState.stacks) do return {}, false
 	stack := &kernelState.stacks[index / 2]
 	part := stack.kernel[:] if index % 2 == 0 else stack.ist[:]
@@ -63,9 +67,11 @@ kernel_memory_contains :: proc(addr: u64) -> bool {
 PROTDOMAIN_FIXED_PAGES :: 2
 protdomain_pages_needed :: proc(regions: []syscalls.MemRegion) -> (needed: u64) {
 	needed = PROTDOMAIN_FIXED_PAGES
+	previous := pmm.NO_PREVIOUS_PAGE
 	for i := 0;; i += 1 {
 		r := kernel_region_at(i) or_break
-		needed += region_tables_needed(0, r)
+		needed += region_tables_needed(0, r, previous)
+		previous = r.logical + r.size - 1
 	}
 	for r in regions do needed += region_tables_needed(0, r)
 	return needed
@@ -87,7 +93,6 @@ protdomain_new :: proc(
 
 	pml4 := pages[1]
 	mem.zero(rawptr(uintptr(pml4)), shared.PAGE_SIZE)
-	pmm.pml4_share_infos(&kernelState.pmm, pml4)
 	unused = pages[PROTDOMAIN_FIXED_PAGES:]
 	for i := 0;; i += 1 {
 		r := kernel_region_at(i) or_break
@@ -107,9 +112,8 @@ protdomain_new :: proc(
 		weightFree = userschedule.SCHED_WEIGHT_TOTAL,
 	}
 	if kernelState.cpuHasPCID {
-		pcidGuards := [][]byte{mem.ptr_to_bytes(&kernelState.pcidAllocator)}
-		spinlock.lock(&kernelState.pcidAllocator.lock, pcidGuards)
-		defer spinlock.unlock(&kernelState.pcidAllocator.lock, pcidGuards)
+		spinlock.lock(&kernelState.pcidAllocator.lock)
+		defer spinlock.unlock(&kernelState.pcidAllocator.lock)
 		if kernelState.pcidAllocator.next < PCID_MAX {
 			pd.pcid = kernelState.pcidAllocator.next
 			kernelState.pcidAllocator.next += 1
@@ -130,10 +134,7 @@ protdomain_resolve_target_NO_LOCK :: proc(
 	if handle == max(int) do return caller, .None
 
 	addr := transmute(u64)handle
-	if addr >= USER_ADDR_END || addr % shared.PAGE_SIZE != 0 do return nil, .InvalidHandle
-	leaf, found := pmm.leaf_find(caller.pml4, addr)
-	if !found || .User in leaf.flags || leaf.bytes != shared.PAGE_SIZE || leaf.phys != addr do return nil, .InvalidHandle
-	if kernel_memory_contains(addr) do return nil, .InvalidHandle
+	if addr == u64(uintptr(caller)) || !kernel_object_at_NO_LOCK(caller, addr) do return nil, .InvalidHandle
 	target = (^ProtectionDomain)(uintptr(addr))
 	if target.magic != PROTDOMAIN_MAGIC do return nil, .InvalidHandle
 	return target, .None
@@ -141,40 +142,34 @@ protdomain_resolve_target_NO_LOCK :: proc(
 
 protdomain_free :: proc(pd: ^ProtectionDomain) {
 	assert(pd != nil)
-	assert(pd.magic == PROTDOMAIN_MAGIC)
+	assert(pd.magic == 0)
 	assert(pd.pml4 != 0)
 	grant_kill_all(pd)
-	pd.magic = 0
+	ring_domain_orphan(pd)
 	pmm.pml4_destroy(&kernelState.pmm, pd.pml4)
 	pmm.refs_remove(&kernelState.pmm, u64(uintptr(pd)), shared.PAGE_SIZE)
 }
 
-domains_write_lock :: proc "contextless" (a, b: ^ProtectionDomain) {
-	if a == b {
-		aGuards := [][]byte{mem.ptr_to_bytes(a)}
-		spinlock.rw_write_lock(&a.lock, aGuards)
-		return
-	}
-	first, second := a, b
-	if uintptr(a) > uintptr(b) do first, second = b, a
-	firstGuards := [][]byte{mem.ptr_to_bytes(first)}
-	secondGuards := [][]byte{mem.ptr_to_bytes(second)}
-	spinlock.rw_write_lock(&first.lock, firstGuards)
-	spinlock.rw_write_lock(&second.lock, secondGuards)
+domains_write_lock :: proc(
+	caller: ^ProtectionDomain,
+	handle: int,
+) -> (
+	target: ^ProtectionDomain,
+	err: shared.Error,
+) {
+	spinlock.rw_write_lock(&caller.lock)
+	defer if err != .None do spinlock.rw_write_unlock(&caller.lock)
+	target = protdomain_resolve_target_NO_LOCK(handle, caller) or_return
+	if target == caller do return target, .None
+	spinlock.rw_write_lock(&target.lock)
+	return target, .None
 }
 
-domains_write_unlock :: proc "contextless" (a, b: ^ProtectionDomain) {
-	if a == b {
-		aGuards := [][]byte{mem.ptr_to_bytes(a)}
-		spinlock.rw_write_unlock(&a.lock, aGuards)
-		return
+domains_write_unlock :: proc "contextless" (caller, target: ^ProtectionDomain) {
+	if target != caller {
+		spinlock.rw_write_unlock(&target.lock)
 	}
-	first, second := a, b
-	if uintptr(a) > uintptr(b) do first, second = b, a
-	firstGuards := [][]byte{mem.ptr_to_bytes(first)}
-	secondGuards := [][]byte{mem.ptr_to_bytes(second)}
-	spinlock.rw_write_unlock(&second.lock, secondGuards)
-	spinlock.rw_write_unlock(&first.lock, firstGuards)
+	spinlock.rw_write_unlock(&caller.lock)
 }
 
 tlb_shootdown :: proc(domain: ^ProtectionDomain, gen: u64) {
@@ -246,18 +241,28 @@ kernel_switch_cr3 :: proc "contextless" () {
 	assert_contextless(kernelCr3Value != 0)
 	ah.write_cr3(kernelCr3Value)
 }
-syscall_prot_domain_create :: proc(regionsPtr, count: u64) -> (handle: int, err: shared.Error) {
+HANDLE_TABLES_MAX :: 8
+syscall_prot_domain_create :: proc(
+	regionsPtr, count, pagesPtr, pagesCount: u64,
+) -> (
+	handle: int,
+	err: shared.Error,
+) {
 	callerDomain := gs_read_cpustate().currentGrant.domain
 	assert(callerDomain != nil)
 
 	if count == 0 || count > syscalls.MAX_REGIONS_PER_CALL do return 0, .InvalidRegionCount
 	regionsBuf: [syscalls.MAX_REGIONS_PER_CALL]syscalls.MemRegion
 	regions := regionsBuf[:count]
+	if pagesCount > syscalls.MAX_TABLES_PER_CALL do return 0, .InvalidRegionCount
+	if pagesCount <= PROTDOMAIN_FIXED_PAGES + HANDLE_TABLES_MAX do return 0, .InvalidSize
+	pagesBuf: [syscalls.MAX_TABLES_PER_CALL]u64 = ---
+	pages := pagesBuf[:pagesCount]
 
-	callerGuards := [][]byte{mem.ptr_to_bytes(callerDomain)}
-	spinlock.rw_write_lock(&callerDomain.lock, callerGuards)
-	defer spinlock.rw_write_unlock(&callerDomain.lock, callerGuards)
+	spinlock.rw_write_lock(&callerDomain.lock)
+	defer spinlock.rw_write_unlock(&callerDomain.lock)
 	if !user_copy_in_NO_LOCK(callerDomain, regions, regionsPtr) do return 0, .InvalidRegionCount
+	if !user_copy_in_NO_LOCK(callerDomain, pages, pagesPtr) do return 0, .InvalidRegionCount
 
 	for &r in regions {
 		if .Present in r.flags do r.flags += {.User}
@@ -268,15 +273,20 @@ syscall_prot_domain_create :: proc(regionsPtr, count: u64) -> (handle: int, err:
 			if ranges_overlap(r.phys, r.size, other.phys, other.size) do return 0, .InvalidRegion
 			if ranges_overlap(r.logical, r.size, other.logical, other.size) do return 0, .InvalidRegion
 		}
-		for k := 0;; k += 1 {
-			kernelRegion := kernel_region_at(k) or_break
-			if ranges_overlap(r.logical, r.size, kernelRegion.logical, kernelRegion.size) do return 0, .InvalidRegion
-		}
+		if region_overlaps_kernel(r) do return 0, .InvalidRegion
 		if !region_grantable_NO_LOCK(callerDomain, r) do return 0, .NotOwned
 	}
 
-	pages := protdomain_pages_from_caller(callerDomain, regions) or_return
-	pd, _ := protdomain_new(pages, regions)
+	domainPages, handleTables := slice.split_at(pages, len(pages) - HANDLE_TABLES_MAX)
+	if !tables_usable(0, regions, domainPages) do return 0, .NoTablePage
+	if !protdomain_pages_enough(domainPages, regions) do return 0, .InvalidSize
+	if !tables_claim(domainPages) do return 0, .NoTablePage
+	if !handle_map_NO_LOCK(callerDomain, domainPages[0], handleTables) {
+		tables_release(domainPages)
+		return 0, .NoTablePage
+	}
+	pd, unused := protdomain_new(domainPages, regions)
+	tables_release(unused)
 	return int(uintptr(pd)), .None
 }
 
@@ -300,9 +310,8 @@ syscall_prot_domain_edit :: proc(
 	tablesBuf: [syscalls.MAX_TABLES_PER_CALL]u64 = ---
 	tables := tablesBuf[:tablesCount]
 	{
-		callerDomainGuards := [][]byte{mem.ptr_to_bytes(callerDomain)}
-		spinlock.rw_read_lock(&callerDomain.lock, callerDomainGuards)
-		defer spinlock.rw_read_unlock(&callerDomain.lock, callerDomainGuards)
+		spinlock.rw_read_lock(&callerDomain.lock)
+		defer spinlock.rw_read_unlock(&callerDomain.lock)
 		if !user_copy_in_NO_LOCK(callerDomain, regions, regionsPtr) do return .InvalidRegionCount
 		if tablesCount > 0 && !user_copy_in_NO_LOCK(callerDomain, tables, tablesPtr) do return .InvalidRegionCount
 	}
@@ -316,13 +325,11 @@ syscall_prot_domain_edit :: proc(
 		tlb_shootdown(target, tlbGen)
 		regions_release(regions)
 	}
-	target = protdomain_resolve_target_NO_LOCK(handle, callerDomain) or_return
-
-	domains_write_lock(callerDomain, target)
+	target = domains_write_lock(callerDomain, handle) or_return
 	defer domains_write_unlock(callerDomain, target)
 
 	tablesNeeded: u64
-	for r, i in regions {
+	for &r, i in regions {
 		for j in i + 1 ..< len(regions) {
 			other := regions[j]
 			if ranges_overlap(r.phys, r.size, other.phys, other.size) do return .InvalidRegion
@@ -331,19 +338,22 @@ syscall_prot_domain_edit :: proc(
 
 		switch op {
 		case .Add, .Claim:
+			isRing := op == .Add && region_is_ring_NO_LOCK(callerDomain, r)
+			if isRing do r.flags = KERNEL_DATA_FLAGS
 			if !mem_region_valid(r) do return .InvalidRegion
 			if !region_mappable(target.pml4, r) do return .InvalidRegion
 			if op == .Claim && !(r.flags <= syscalls.CLAIM_FLAGS) do return .InvalidRegion
-			if op == .Add && !region_grantable_NO_LOCK(callerDomain, r) do return .NotOwned
+			if op == .Add && !isRing && !region_grantable_NO_LOCK(callerDomain, r) do return .NotOwned
 			tablesNeeded += region_tables_needed(target.pml4, r)
 		case .Delete:
 			if !mem_region_range_valid(r) do return .InvalidRegion
-			if !region_mapped(target.pml4, r) do return .NotFound
+			if region_overlaps_kernel(r) do return .InvalidRegion
+			if !region_is_ring_NO_LOCK(target, r) && !region_mapped(target.pml4, r) do return .NotFound
 		}
 	}
 
 	if !tables_usable(target.pml4, regions, tables) do return .NoTablePage
-	if !tables_enough(target.pml4, tablesNeeded, tables) do return .NoTablePage
+	if !tables_enough(target.pml4, tablesNeeded, tables) do return .NoTablePage if len(tables) == 0 else .InvalidSize
 
 	if op == .Claim && !regions_claim(regions) do return .Busy
 	defer if op == .Claim do regions_release(regions)
@@ -357,7 +367,14 @@ syscall_prot_domain_edit :: proc(
 			if op == .Claim do mem.zero(rawptr(uintptr(r.phys)), int(r.size))
 			mapErr := region_map(target.pml4, r, &unusedTables)
 			assert(mapErr == .None)
+			if op == .Add && region_is_ring_NO_LOCK(target, r) {
+				ring := (^Ring)(uintptr(r.phys))
+				spinlock.lock(&ring.lock)
+				if ring.magic == RING_MAGIC do ring.mutable.users += 1
+				spinlock.unlock(&ring.lock)
+			}
 		case .Delete:
+			if region_is_ring_NO_LOCK(target, r) do ring_orphan((^Ring)(uintptr(r.phys)), target)
 			region_unmap(target.pml4, r)
 		}
 	}
@@ -374,8 +391,19 @@ syscall_prot_domain_edit :: proc(
 syscall_prot_domain_destroy :: proc(handle: int) -> (err: shared.Error) {
 	caller := gs_read_cpustate().currentGrant.domain
 	assert(caller != nil)
-	pd := protdomain_resolve_target_NO_LOCK(handle, caller) or_return
-	if pd == caller do return .NoPermission
+	if handle == max(int) do return .NoPermission
+
+	pd: ^ProtectionDomain
+	tlbGen: u64
+	{
+		spinlock.rw_write_lock(&caller.lock)
+		defer spinlock.rw_write_unlock(&caller.lock)
+		pd = protdomain_resolve_target_NO_LOCK(handle, caller) or_return
+		pd.magic = 0
+		tlbGen = handle_unmap_NO_LOCK(caller, u64(uintptr(pd)))
+	}
 	protdomain_free(pd)
+	tlb_shootdown(caller, tlbGen)
+	pmm.refs_remove(&kernelState.pmm, u64(uintptr(pd)), shared.PAGE_SIZE)
 	return .None
 }

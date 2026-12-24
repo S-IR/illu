@@ -2,6 +2,7 @@ package nvme
 
 import ah "../../asm_helpers"
 import "../../lib/clock"
+import "../../lib/userschedule"
 
 regCap: u32 : 0x00
 regCc: u32 : 0x14
@@ -94,9 +95,9 @@ write_aqa :: proc(c: Controller, val: AQA) {write32(c, regAqa, transmute(u32)val
 
 CAP_TIMEOUT_UNIT_MS :: u64(500)
 
-ready_deadline :: proc(cap: CAP) -> u64 {
+ready_deadline :: proc(infos: ^userschedule.CpuInfoPage, cap: CAP) -> u64 {
 	assert(cap.to != 0)
-	return clock.deadline_after_ms(u64(cap.to) * CAP_TIMEOUT_UNIT_MS)
+	return clock.deadline_after_ms(infos, u64(cap.to) * CAP_TIMEOUT_UNIT_MS)
 }
 
 doorbell_stride :: proc(cap: CAP) -> u32 {

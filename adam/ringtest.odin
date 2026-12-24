@@ -24,7 +24,6 @@ RingTestPage :: struct {
 	cq:         [4]RingTestCqe,
 	sqDoorbell: u32,
 	cqDoorbell: u32,
-	authority:  [3]byte,
 }
 #assert(offset_of(RingTestPage, cq) % 8 == 0)
 
@@ -34,7 +33,7 @@ ring_test_complete :: proc(cqe: ^RingTestCqe, token, status, phase: u16) {
 }
 
 ring_test :: proc() {
-	addr, claimErr := alloc.pages_claim(1, {.Present, .Write}, u64(uintptr(&adamHeap)))
+	addr, claimErr := alloc.pages_claim(cpuInfos, 1, {.Present, .Write}, u64(uintptr(&adamHeap)))
 	assert(claimErr == .None)
 	page := (^RingTestPage)(uintptr(addr))
 
@@ -45,7 +44,6 @@ ring_test :: proc() {
 		{op = .Accept},
 	}
 	desc := syscalls.RingDesc {
-		authorityPtr = u64(uintptr(&page.authority)),
 		sq = {
 			phys = u64(uintptr(&page.sq)),
 			entrySize = size_of(RingTestEntry),
@@ -63,17 +61,16 @@ ring_test :: proc() {
 			phaseBit = 0,
 			statusOffset = u64(offset_of(RingTestCqe, status)),
 		},
-		authoritySize = len(page.authority),
 		rulesPtr = u64(uintptr(&rules)),
 		rulesCount = len(rules),
 	}
 
 	overlapping := desc
 	overlapping.cq.phys = overlapping.sq.phys
-	handle, err := syscalls.syscall_ring_create_userspace(&overlapping)
+	handle, err := alloc.ring_create(cpuInfos, overlapping, addr)
 	assert(err == .InvalidRing)
 
-	handle, err = syscalls.syscall_ring_create_userspace(&desc)
+	handle, err = alloc.ring_create(cpuInfos, desc, addr)
 	assert(err == .None)
 
 	good := [4]RingTestEntry{{value = 42}, {value = 42}, {value = 42}, {value = 42}}
@@ -121,7 +118,7 @@ ring_test :: proc() {
 }
 
 memory_access_test :: proc() {
-	page, claimErr := alloc.pages_claim(1, {.Present, .Write}, u64(uintptr(&adamHeap)))
+	page, claimErr := alloc.pages_claim(cpuInfos, 1, {.Present, .Write}, u64(uintptr(&adamHeap)))
 	assert(claimErr == .None)
 
 	written := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}

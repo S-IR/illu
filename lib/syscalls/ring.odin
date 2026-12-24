@@ -15,6 +15,31 @@ RingDesc :: struct {
 	cq:            RingCq,
 	rulesPtr:      u64,
 	rulesCount:    u64,
+	memory:        u64,
+	memorySize:    u64,
+}
+
+RingPin :: struct {
+	phys, bytes: u64,
+}
+RING_SLOT_BYTES :: 16
+RING_DEPTH_MAX :: 1 << 16
+
+RingLayout :: struct {
+	slots, pins, freeTokens, rules, bytes: u64,
+}
+ring_layout :: proc "contextless" (depth, rulesCount, pinsPerEntry: u64) -> (rl: RingLayout) {
+	assert_contextless(depth <= RING_DEPTH_MAX && pinsPerEntry <= rulesCount)
+	rl.slots = shared.PAGE_SIZE
+	rl.pins = rl.slots + depth * RING_SLOT_BYTES
+	rl.rules = rl.pins + depth * pinsPerEntry * size_of(RingPin)
+	rl.freeTokens = rl.rules + rulesCount * size_of(ContractRule)
+	rl.bytes = (rl.freeTokens + depth * size_of(u16) + shared.PAGE_SIZE - 1) &~ (shared.PAGE_SIZE - 1)
+	return rl
+}
+rules_pin_count :: proc "contextless" (rules: []ContractRule) -> (count: u64) {
+	for rule in rules do if rule.op == .Pin do count += 1
+	return count
 }
 
 RingReapEntry :: struct {
@@ -26,11 +51,16 @@ RingReapEntry :: struct {
 when !KERNEL_BUILD {
 	syscall_ring_create_userspace :: proc "contextless" (
 		desc: ^RingDesc,
+		tables: []u64,
 	) -> (
 		handle: int,
 		err: shared.Error,
 	) {
-		rawErr, rawHandle := syscall_ring_create(u64(uintptr(desc)))
+		rawErr, rawHandle := syscall_ring_create(
+			u64(uintptr(desc)),
+			u64(uintptr(raw_data(tables))),
+			u64(len(tables)),
+		)
 		return rawHandle, shared.Error(rawErr)
 	}
 

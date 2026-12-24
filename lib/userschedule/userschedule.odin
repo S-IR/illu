@@ -69,11 +69,8 @@ save_area_init :: proc "contextless" (area: ^UserSaveArea, rip, rsp: u64) {
 
 SCHED_WEIGHT_TOTAL :: u64(1_000_000)
 
-SHARED_REGION_BASE :: u64(0x7F80_0000_0000)
-REFS_ADDR :: SHARED_REGION_BASE
-CPU_INFO_ADDR :: u64(0x7FF0_0000_0000)
-
 MAX_IDLE_STATES :: 7
+PEB_SHARED_MEMORY_OFFSET :: 0x88
 
 CpuInfo :: struct #align (64) {
 	grantedWeight: u64,
@@ -86,7 +83,7 @@ CpuInfo :: struct #align (64) {
 
 CpuInfoPage :: struct {
 	tscTicksPerMs: u64,
-	refsCount:     u64,
+	refs:          []u32,
 	cpuCount:      u32,
 	cpus:          [0]CpuInfo,
 }
@@ -94,10 +91,4 @@ CpuInfoPage :: struct {
 
 cpu_infos :: proc "contextless" (page: ^CpuInfoPage) -> []CpuInfo {
 	return ([^]CpuInfo)(&page.cpus)[:page.cpuCount]
-}
-
-shared_refs :: proc "contextless" () -> []u32 {
-	page := (^CpuInfoPage)(uintptr(CPU_INFO_ADDR))
-	refs := ([^]u32)(uintptr(REFS_ADDR))
-	return refs[:page.refsCount]
 }

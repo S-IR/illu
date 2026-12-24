@@ -2,7 +2,9 @@ package ntdi
 
 import "../../alloc"
 import "../../syscalls"
+import "../../userschedule"
 import _ "../../win64rt"
+import "base:intrinsics"
 import "base:runtime"
 
 @(export)
@@ -35,6 +37,11 @@ GetProcessHeap :: proc "c" () -> rawptr {
 
 processHeap: alloc.Heap
 
+foreign _ {
+	gs_read_u64 :: proc "c" (offset: u64) -> u64 ---
+}
+TEB_PEB_OFFSET :: 0x60
+
 HeapAllocHeader :: struct #align (64) {
 	totalSize: int,
 }
@@ -44,6 +51,9 @@ HeapAlloc :: proc "c" (heap: rawptr, flags: u32, size: uint) -> rawptr {
 	context = runtime.default_context()
 	if size > uint(max(int)) - size_of(HeapAllocHeader) do return nil
 	totalSize := int(size) + size_of(HeapAllocHeader)
+	peb := gs_read_u64(TEB_PEB_OFFSET)
+	infos := (^^userschedule.CpuInfoPage)(uintptr(peb + userschedule.PEB_SHARED_MEMORY_OFFSET))^
+	intrinsics.atomic_store(&processHeap.infos, infos)
 	p, err := alloc.heap_alloc(&processHeap, totalSize, align_of(HeapAllocHeader), true)
 	if err != {} do return nil
 	header := (^HeapAllocHeader)(p)

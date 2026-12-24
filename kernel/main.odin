@@ -61,7 +61,7 @@ kernel_main :: proc "sysv" (bootParams: ^uefi.KernelParams) {
 		assert(cpuEntriesPhys % RUN_PART_ALIGN == 0)
 		assert(gdtsPhys % RUN_PART_ALIGN == 0)
 		assert(pcidSeenGensPhys % RUN_PART_ALIGN == 0)
-		assert(cpuInfosPhys % shared.PAGE_SIZE == 0)
+		assert(cpuInfosPhys % (2 * mem.Megabyte) == 0)
 		kernelState.cpus = ([^]CpuState)(uintptr(cpusPhys))[:cpuCount]
 		kernelState.cpuEntries = ([^]CpuEntry)(uintptr(cpuEntriesPhys))[:cpuCount]
 		kernelState.gdts = ([^]GDT)(uintptr(gdtsPhys))[:cpuCount]

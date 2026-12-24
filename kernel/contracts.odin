@@ -20,9 +20,8 @@ syscall_contract_memory_access :: proc(dst, buf, bufLen, dirRaw: u64) -> (err: s
 	slotBuf: [syscalls.CONTRACT_ACCESS_MAX]byte
 	#assert(size_of(slotBuf) < 2 * mem.Kilobyte)
 	slot := slotBuf[:bufLen]
-	callerGuards := [][]byte{mem.ptr_to_bytes(caller)}
-	spinlock.rw_read_lock(&caller.lock, callerGuards)
-	defer spinlock.rw_read_unlock(&caller.lock, callerGuards)
+	spinlock.rw_read_lock(&caller.lock)
+	defer spinlock.rw_read_unlock(&caller.lock)
 	if dir == .Write && !user_copy_in_NO_LOCK(caller, slot, buf) do return .InvalidAddress
 	if dir == .Read && !user_range_accessible_NO_LOCK(caller, buf, bufLen, true) do return .InvalidAddress
 	{
@@ -82,10 +81,8 @@ contract_validate :: proc(rules: []syscalls.ContractRule, isWrite: bool) -> bool
 			if rule.imm <= u64(pc) || rule.imm > u64(len(rules)) do return false
 		case .Accept:
 			if rule.a != 0 || rule.b != 0 || rule.imm != 0 do return false
-		case .HasPermR, .HasPermW:
+		case .HasPermR, .HasPermW, .Pin:
 			if rule.a >= 8 || rule.b >= 8 || rule.imm != 0 do return false
-		case .Pin:
-			return false
 		case:
 			return false
 		}
@@ -98,6 +95,7 @@ contract_run_NO_LOCK :: proc(
 	slot: []byte,
 	dstOffset: u64,
 	domain: ^ProtectionDomain,
+	pins: []syscalls.RingPin,
 ) -> (
 	ok: bool,
 ) {
@@ -105,6 +103,7 @@ contract_run_NO_LOCK :: proc(
 	r: [8]u64
 	r[0] = dstOffset
 	r[1] = u64(len(slot))
+	pinned := 0
 
 	for pc := 0; pc < len(rules); {
 		rule := rules[pc]
@@ -163,7 +162,11 @@ contract_run_NO_LOCK :: proc(
 		case .Accept:
 			return true
 		case .Pin:
-			unreachable()
+			if !user_range_accessible_NO_LOCK(domain, r[rule.a], r[rule.b], false) do return false
+			start := pmm.addr_round_down_to_page(r[rule.a])
+			end := pmm.addr_round_up_to_page(r[rule.a] + r[rule.b])
+			pins[pinned] = {start, end - start}
+			pinned += 1
 		case:
 			unreachable()
 		}

@@ -5,25 +5,25 @@ import "../shared"
 import "../syscalls"
 import "../userschedule"
 import "base:intrinsics"
+import "core:mem"
 
 SELF :: max(int)
 TABLES_FOR_OWN_MAPPING_MAX :: 6
-#assert(syscalls.MAX_TABLES_PER_CALL * shared.PAGE_SIZE <= 2 * 1024 * 1024)
+#assert(syscalls.MAX_TABLES_PER_CALL * shared.PAGE_SIZE <= 2 * mem.Megabyte)
 
 PageSearch :: struct {
 	count, at, end, wrapEnd: u64,
 }
 
-page_search :: proc(count, near: u64) -> PageSearch {
+page_search :: proc(refs: []u32, count, near: u64) -> PageSearch {
 	assert(count > 0)
-	total := u64(len(userschedule.shared_refs()))
+	total := u64(len(refs))
 	if count > total do return {}
 	start := min(near / shared.PAGE_SIZE, total)
 	return {count = count, at = start, end = total, wrapEnd = min(start + count - 1, total)}
 }
 
-page_search_next :: proc(search: ^PageSearch) -> (phys: u64, found: bool) {
-	refs := userschedule.shared_refs()
+page_search_next :: proc(refs: []u32, search: ^PageSearch) -> (phys: u64, found: bool) {
 	for {
 		run: u64
 		for search.at < search.end {
@@ -53,6 +53,7 @@ tables_max :: proc(regions: []syscalls.MemRegion) -> (count: u64) {
 }
 
 domain_edit :: proc(
+	infos: ^userschedule.CpuInfoPage,
 	handle: int,
 	regions: []syscalls.MemRegion,
 	op: syscalls.MemRegionOp,
@@ -61,13 +62,12 @@ domain_edit :: proc(
 	err := syscalls.syscall_prot_domain_edit_userspace(handle, regions, op)
 	if err != .NoTablePage do return err
 
-	count := tables_max(regions)
-	if count > syscalls.MAX_TABLES_PER_CALL do return .InvalidSize
+	count := min(tables_max(regions), syscalls.MAX_TABLES_PER_CALL)
 	tablesBuf: [syscalls.MAX_TABLES_PER_CALL]u64 = ---
 	tables := tablesBuf[:count]
 
-	search := page_search(count, near)
-	for first in page_search_next(&search) {
+	search := page_search(infos.refs, count, near)
+	for first in page_search_next(infos.refs, &search) {
 		for &table, i in tables do table = first + u64(i) * shared.PAGE_SIZE
 		err = syscalls.syscall_prot_domain_edit_userspace(handle, regions, op, tables)
 		if err != .NoTablePage do return err
@@ -75,19 +75,86 @@ domain_edit :: proc(
 	return .NoTablePage
 }
 
-pages_claim :: proc(count: u64, flags: lmem.PageFlags, near: u64) -> (phys: u64, err: shared.Error) {
+domain_create :: proc(
+	infos: ^userschedule.CpuInfoPage,
+	regions: []syscalls.MemRegion,
+	near: u64,
+) -> (
+	handle: int,
+	err: shared.Error,
+) {
+	pages: [syscalls.MAX_TABLES_PER_CALL]u64 = ---
+	search := page_search(infos.refs, len(pages), near)
+	for first in page_search_next(infos.refs, &search) {
+		for &page, i in pages do page = first + u64(i) * shared.PAGE_SIZE
+		handle, err = syscalls.syscall_prot_domain_create_userspace(regions, pages[:])
+		if err != .NoTablePage do return handle, err
+	}
+	return 0, .NoTablePage
+}
+
+ring_create :: proc(
+	infos: ^userschedule.CpuInfoPage,
+	desc: syscalls.RingDesc,
+	near: u64,
+) -> (
+	handle: int,
+	err: shared.Error,
+) {
+	rules := ([^]syscalls.ContractRule)(uintptr(desc.rulesPtr))[:desc.rulesCount]
+	if desc.sq.depth > syscalls.RING_DEPTH_MAX do return 0, .InvalidRing
+	layout := syscalls.ring_layout(desc.sq.depth, desc.rulesCount, syscalls.rules_pin_count(rules))
+	tables: [TABLES_FOR_OWN_MAPPING_MAX]u64
+	withMemory := desc
+	withMemory.memorySize = layout.bytes
+
+	search := page_search(infos.refs, layout.bytes / shared.PAGE_SIZE + len(tables), near)
+	for first in page_search_next(infos.refs, &search) {
+		withMemory.memory = first
+		for &table, i in tables do table = first + layout.bytes + u64(i) * shared.PAGE_SIZE
+		handle, err = syscalls.syscall_ring_create_userspace(&withMemory, tables[:])
+		if err != .NoTablePage && err != .Busy do return handle, err
+	}
+	return 0, .OutOfMemory
+}
+
+CLAIM_BYTES_PER_CALL :: u64(64 * mem.Megabyte)
+pages_claim :: proc(
+	infos: ^userschedule.CpuInfoPage,
+	count: u64,
+	flags: lmem.PageFlags,
+	near: u64,
+) -> (
+	phys: u64,
+	err: shared.Error,
+) {
 	assert(.Present in flags)
 	assert(flags <= syscalls.CLAIM_FLAGS)
 	if count == 0 do return 0, .InvalidSize
 
-	search := page_search(count, near)
-	for first in page_search_next(&search) {
-		size := count * shared.PAGE_SIZE
-		region := [1]syscalls.MemRegion {
-			{phys = first, logical = first, size = size, pageSize = ._4KB, flags = flags},
+	search := page_search(infos.refs, count, near)
+	for first in page_search_next(infos.refs, &search) {
+		end := first + count * shared.PAGE_SIZE
+		at := first
+		for at < end {
+			region := [1]syscalls.MemRegion {
+				{
+					phys = at,
+					logical = at,
+					size = min(CLAIM_BYTES_PER_CALL, end - at),
+					pageSize = ._4KB,
+					flags = flags,
+				},
+			}
+			err = domain_edit(infos, SELF, region[:], .Claim, end)
+			if err != .None do break
+			at += region[0].size
 		}
-		err = domain_edit(SELF, region[:], .Claim, first + size)
-		if err == .None do return first, .None
+		if at == end do return first, .None
+		if at > first {
+			releaseErr := pages_release(first, (at - first) / shared.PAGE_SIZE)
+			assert(releaseErr == .None)
+		}
 		if err != .Busy && err != .InvalidRegion do return 0, err
 	}
 	return 0, .OutOfMemory

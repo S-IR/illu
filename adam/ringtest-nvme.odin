@@ -23,15 +23,14 @@ RingTestParams :: struct {
 	nsid, lbaSize:                                    u32,
 	allowedLba, deniedLba:                            u64,
 	ownBuf, foreignBuf:                               u64,
-	authority, cq:                                    u64,
-	capAccepted:                                      u64,
+	cq:                                               u64,
 	writeErr, readErr, deniedReadErr, deniedWriteErr: shared.Error,
-	foreignErr, capErr, capFullErr, otherErr:         shared.Error,
-	authWriteErr, authReadErr, cqWriteErr, cqReadErr: shared.Error,
+	foreignErr, otherErr:                             shared.Error,
+	cqWriteErr, cqReadErr:                            shared.Error,
 	writeStatus, readStatus:                          u16,
-	readMatch, authMatch:                             bool,
+	readMatch:                                        bool,
 }
-#assert(size_of(RingTestParams) == 200)
+#assert(size_of(RingTestParams) == 152)
 
 ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	nvmeDisk, isNvme := &disk.driver.(diskhelpers.NvmeDisk)
@@ -40,9 +39,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	rings := &nvmeDisk.rings
 	assert(disk.blockCount > RING_TEST_WINDOW_FROM_END)
 
-	infos := userschedule.cpu_infos(
-		(^userschedule.CpuInfoPage)(uintptr(userschedule.CPU_INFO_ADDR)),
-	)
+	infos := userschedule.cpu_infos(cpuInfos)
 	assert(len(rings.v) == len(infos))
 	ringCount: u64
 	for r in rings.v do if r != {} do ringCount += 1
@@ -62,16 +59,15 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	other := rings.v[selfCpu]
 	assert(ring != {} && other != {})
 	assert(ring.handle != other.handle)
-	authority := u64(uintptr(&rings.authority[u64(cpu) * u64(ring.info.depth - 1)]))
 
-	ownBuf, ownErr := alloc.pages_claim(1, {.Present, .Write}, u64(uintptr(&adamHeap)))
+	ownBuf, ownErr := alloc.pages_claim(cpuInfos, 1, {.Present, .Write}, u64(uintptr(&adamHeap)))
 	assert(ownErr == .None)
-	foreignBuf, foreignErr := alloc.pages_claim(1, {.Present, .Write}, ownBuf)
+	foreignBuf, foreignErr := alloc.pages_claim(cpuInfos, 1, {.Present, .Write}, ownBuf)
 	assert(foreignErr == .None)
 
-	_, ntdllOk := pe.register(&gs.peRegistry, "ntdll.dll", NTDLL_IMMITATOR_BYTES)
+	_, ntdllOk := pe.register(cpuInfos, &gs.peRegistry, "ntdll.dll", NTDLL_IMMITATOR_BYTES)
 	assert(ntdllOk)
-	firstpe, loadOk := pe.load(FIRSTPE_BYTES)
+	firstpe, loadOk := pe.load(cpuInfos, FIRSTPE_BYTES)
 	assert(loadOk)
 	paramsRva, paramsFound := firstpe.image.exports[pe.pe_name_hash("ringTestParams")]
 	assert(paramsFound)
@@ -86,19 +82,15 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 		deniedLba   = disk.blockCount,
 		ownBuf      = ownBuf,
 		foreignBuf  = foreignBuf,
-		authority   = authority,
 		cq          = u64(uintptr(ring.info.cq)),
 	}
 
-	child, runErr := pe.pe_run(&gs.peRegistry, &firstpe, firstpe.image.entryRva, cpu, FIRSTPE_WEIGHT)
+	child, runErr := pe.pe_run(cpuInfos, &gs.peRegistry, &firstpe, firstpe.image.entryRva, cpu, FIRSTPE_WEIGHT)
 	syscalls.syscall_debug_print_userspace("ring nvme pe_run err", u64(runErr))
 	assert(runErr == .None)
 
-	slots := make([]u64, len(rings.v), context.temp_allocator)
-	slots[cpu] = 1
-	grantErr := nvme_rings_grant(rings^, child, slots)
-	syscalls.syscall_debug_print_userspace("ring nvme grant err", u64(grantErr))
-	assert(grantErr == .None)
+	shareErr := nvme_ring_share(ring, child)
+	assert(shareErr == .None)
 	bufGrant := [1]syscalls.MemRegion {
 		{
 			phys = ownBuf,
@@ -108,7 +100,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 			flags = {.Present, .Write, .NX},
 		},
 	}
-	editErr := alloc.domain_edit(child, bufGrant[:], .Add, ownBuf)
+	editErr := alloc.domain_edit(cpuInfos, child, bufGrant[:], .Add, ownBuf)
 	assert(editErr == .None)
 	intrinsics.atomic_store(&p.ready, 1)
 
@@ -125,13 +117,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	syscalls.syscall_debug_print_userspace("ring nvme deniedReadErr", u64(p.deniedReadErr))
 	syscalls.syscall_debug_print_userspace("ring nvme deniedWriteErr", u64(p.deniedWriteErr))
 	syscalls.syscall_debug_print_userspace("ring nvme foreignErr", u64(p.foreignErr))
-	syscalls.syscall_debug_print_userspace("ring nvme capAccepted", p.capAccepted)
-	syscalls.syscall_debug_print_userspace("ring nvme capErr", u64(p.capErr))
-	syscalls.syscall_debug_print_userspace("ring nvme capFullErr", u64(p.capFullErr))
 	syscalls.syscall_debug_print_userspace("ring nvme otherErr", u64(p.otherErr))
-	syscalls.syscall_debug_print_userspace("ring nvme authWriteErr", u64(p.authWriteErr))
-	syscalls.syscall_debug_print_userspace("ring nvme authReadErr", u64(p.authReadErr))
-	syscalls.syscall_debug_print_userspace("ring nvme authMatch", u64(p.authMatch))
 	syscalls.syscall_debug_print_userspace("ring nvme cqReadErr", u64(p.cqReadErr))
 	syscalls.syscall_debug_print_userspace("ring nvme cqWriteErr", u64(p.cqWriteErr))
 
@@ -139,9 +125,7 @@ ring_nvme_test :: proc(disk: ^diskhelpers.Disk) {
 	assert(p.writeErr == .None && (p.writeStatus >> 1) & NVME_STATUS_MASK == 0)
 	assert(p.readErr == .None && (p.readStatus >> 1) & NVME_STATUS_MASK == 0 && p.readMatch)
 	assert(p.deniedReadErr == .Denied && p.deniedWriteErr == .Denied && p.foreignErr == .Denied)
-	assert(p.capErr == .None && p.capAccepted == 1 && p.capFullErr == .RingFull)
-	assert(p.otherErr == .NoPermission)
-	assert(p.authWriteErr == .None && p.authReadErr == .None && p.authMatch)
+	assert(p.otherErr == .InvalidHandle)
 	assert(p.cqReadErr == .NotOwned && p.cqWriteErr == .NotOwned)
 
 	for syscalls.syscall_grant_edit_userspace(child, cpu, FIRSTPE_WEIGHT) == .None do intrinsics.cpu_relax()
