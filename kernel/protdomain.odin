@@ -205,7 +205,8 @@ tlb_sync :: proc "contextless" (cpu: ^CpuState) {
 	if domain == nil do return
 	gen := intrinsics.atomic_load(&domain.tlbGen)
 	if intrinsics.atomic_load(&cpu.tlbAckGen) >= gen do return
-	if kernelState.cpuMeltdownVulnerable {
+	onKernelPML4 := ah.read_cr3() & pmm.ENTRY_ADDR_MASK == kernelState.pmm.kernelPML4
+	if onKernelPML4 {
 		intrinsics.atomic_store(&cpu.tlbAckGen, gen)
 		return
 	}
